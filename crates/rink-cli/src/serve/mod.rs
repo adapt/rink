@@ -1,5 +1,6 @@
 mod auth;
 mod codec;
+mod protocol;
 mod scheduler;
 #[cfg(test)]
 mod tests;
@@ -18,7 +19,8 @@ use axum::{
 };
 use codec::Codec;
 use futures_util::{StreamExt, stream};
-use rink_core::{AutoregressiveModel, KvCachePrecision, MultiSequenceModel, chat::TextMessage};
+use protocol::{ApiFunction, Message, ReasoningEffort, Settings, Tool, ToolChoice};
+use rink_core::{AutoregressiveModel, KvCachePrecision, MultiSequenceModel};
 use scheduler::{Job, Output, Submission};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -155,7 +157,13 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
 #[serde(deny_unknown_fields)]
 struct Request {
     model: String,
-    messages: Vec<TextMessage>,
+    messages: Vec<Message>,
+    #[serde(default)]
+    tools: Vec<Tool>,
+    #[serde(default)]
+    tool_choice: ToolChoice,
+    #[serde(default)]
+    reasoning_effort: ReasoningEffort,
     #[serde(default, alias = "max_tokens")]
     max_completion_tokens: Option<usize>,
     #[serde(default)]
@@ -241,11 +249,14 @@ async fn complete(
         )
     })?;
     let codec = app.codec.clone();
-    let (prompt, permit) =
-        tokio::task::spawn_blocking(move || (codec.prompt(&request.messages), permit))
-            .await
-            .map_err(ApiError::internal)?;
-    let prompt = prompt.map_err(ApiError::invalid)?;
+    let (prompt, settings, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let settings = Settings::new(request.tools, request.tool_choice, request.reasoning_effort)?;
+        let prompt = codec.prompt(&request.messages, &settings)?;
+        Ok((prompt, settings, permit))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::invalid)?;
     let prompt_tokens = prompt.len();
     let available = app.context.saturating_sub(prompt_tokens);
     let limit = request
@@ -273,6 +284,7 @@ async fn complete(
         .try_send((
             Job {
                 prompt,
+                settings,
                 limit,
                 output,
                 _permit: permit,
@@ -316,8 +328,22 @@ async fn complete(
         match event {
             Output::Text(delta) => text.push_str(&delta),
             Output::Failed(error) => return Err(ApiError::internal(error)),
-            Output::Finished { reason, tokens } => {
-                let mut reply = meta.response("chat.completion", json!([{"index":0,"message":{"role":"assistant","content":text},"finish_reason":reason}]));
+            Output::Finished {
+                reason,
+                tokens,
+                calls,
+            } => {
+                let mut message = json!({"role":"assistant","content":text});
+                if !calls.is_empty() {
+                    if text.is_empty() {
+                        message["content"] = Value::Null;
+                    }
+                    message["tool_calls"] = meta.tool_calls(calls, false);
+                }
+                let mut reply = meta.response(
+                    "chat.completion",
+                    json!([{"index":0,"message":message,"finish_reason":reason}]),
+                );
                 reply["usage"] = meta.usage(tokens);
                 return Ok(Json(reply).into_response());
             }
@@ -333,6 +359,15 @@ struct Metadata {
     prompt_tokens: usize,
 }
 impl Metadata {
+    fn tool_calls(&self, calls: Vec<ApiFunction>, streaming: bool) -> Value {
+        Value::Array(calls.into_iter().enumerate().map(|(index, function)| {
+            let mut call = json!({"id":format!("call_{}_{index}",self.id),"type":"function","function":function});
+            if streaming {
+                call["index"] = json!(index);
+            }
+            call
+        }).collect())
+    }
     fn response(&self, object: &str, choices: Value) -> Value {
         json!({"id":self.id,"object":object,"created":self.created,"model":self.model,"choices":choices})
     }
@@ -356,8 +391,17 @@ fn stream_reply(meta: Metadata, events: mpsc::Receiver<Output>, usage: bool) -> 
                 let delta = meta.chunk(json!({"content":text}), None);
                 return Some((vec![delta], Some((meta, events))));
             }
-            Some(Output::Finished { reason, tokens }) => {
-                let mut values = vec![meta.chunk(json!({}), Some(reason))];
+            Some(Output::Finished {
+                reason,
+                tokens,
+                calls,
+            }) => {
+                let mut values = Vec::new();
+                if !calls.is_empty() {
+                    values
+                        .push(meta.chunk(json!({"tool_calls":meta.tool_calls(calls, true)}), None));
+                }
+                values.push(meta.chunk(json!({}), Some(reason)));
                 if usage {
                     let mut chunk = meta.response("chat.completion.chunk", json!([]));
                     chunk["usage"] = meta.usage(tokens);

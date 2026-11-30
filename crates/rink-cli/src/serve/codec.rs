@@ -1,7 +1,7 @@
+use super::protocol::{ApiFunction, Message, Settings, history};
 use crate::models::Kind;
 use anyhow::{Result, ensure};
 use rink_bonsai::chat as bonsai;
-use rink_core::chat::{TextMessage, TextRole};
 use rink_inkling::chat as inkling;
 use std::path::Path;
 use tokenizers::{
@@ -33,14 +33,11 @@ impl Codec {
         }
     }
 
-    pub fn prompt(&self, messages: &[TextMessage]) -> Result<Vec<u32>> {
-        ensure!(
-            messages.last().is_some_and(|m| m.role == TextRole::User),
-            "messages must end with a user message"
-        );
+    pub fn prompt(&self, messages: &[Message], settings: &Settings) -> Result<Vec<u32>> {
+        let turns = history(messages)?;
         match self {
-            Self::Inkling(c) => c.text_prompt(messages),
-            Self::Bonsai(c) => c.text_prompt(messages),
+            Self::Inkling(c) => c.chat_prompt(&turns, settings.effort, &settings.tools),
+            Self::Bonsai(c) => c.chat_prompt(&turns, settings.effort, &settings.tools),
         }
     }
 
@@ -51,10 +48,13 @@ impl Codec {
         }
     }
 
-    pub fn decoder(&self) -> ReplyDecoder<'_> {
+    pub fn decoder(&self, settings: &Settings) -> ReplyDecoder<'_> {
         let (tokenizer, parser) = match self {
             Self::Inkling(c) => (c.tokenizer(), Parser::Inkling(c.parser())),
-            Self::Bonsai(c) => (c.tokenizer(), Parser::Bonsai(c.parser(0.0, &[]))),
+            Self::Bonsai(c) => (
+                c.tokenizer(),
+                Parser::Bonsai(c.parser(settings.effort, &settings.tools)),
+            ),
         };
         ReplyDecoder {
             tokenizer,
@@ -109,12 +109,27 @@ impl ReplyDecoder<'_> {
         }
     }
 
-    pub fn finish(&mut self) -> Result<()> {
+    pub fn finish(&mut self, settings: &Settings) -> Result<Vec<ApiFunction>> {
         let calls = match &mut self.parser {
             Parser::Inkling(p) => p.finish()?,
             Parser::Bonsai(p) => p.finish(self.tokenizer)?,
         };
-        ensure!(calls.is_empty(), "model emitted an unrequested tool call");
-        Ok(())
+        calls
+            .into_iter()
+            .map(|call| {
+                ensure!(
+                    settings
+                        .tools
+                        .iter()
+                        .any(|t| t["name"].as_str() == Some(&call.name)),
+                    "model emitted an unrequested tool call"
+                );
+                let arguments = call.arguments.map_err(anyhow::Error::msg)?;
+                Ok(ApiFunction {
+                    name: call.name,
+                    arguments: arguments.to_string(),
+                })
+            })
+            .collect()
     }
 }

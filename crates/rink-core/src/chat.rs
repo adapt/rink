@@ -19,7 +19,7 @@ pub struct TextMessage {
     pub content: String,
 }
 
-fn text_content<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub fn text_content<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     use serde::Deserialize;
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "lowercase")]
@@ -36,6 +36,45 @@ fn text_content<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Str
         Content::String(text) => text,
         Content::Parts(parts) => parts.into_iter().map(|Part::Text { text }| text).collect(),
     })
+}
+
+/// A complete assistant tool round has one result per call. The API resolves
+/// client call IDs to names before either model renders its native history.
+pub enum ChatTurn<'a> {
+    System(&'a str),
+    User(&'a str),
+    Assistant {
+        text: &'a str,
+        calls: Vec<FunctionCall>,
+    },
+    ToolResults(Vec<(&'a str, &'a str)>),
+}
+
+impl<'a> From<&'a TextMessage> for ChatTurn<'a> {
+    fn from(message: &'a TextMessage) -> Self {
+        match message.role {
+            TextRole::System => Self::System(&message.content),
+            TextRole::User => Self::User(&message.content),
+            TextRole::Assistant => Self::Assistant {
+                text: &message.content,
+                calls: Vec::new(),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: serde_json::Map<String, Value>,
+}
+
+pub fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
 #[derive(Debug)]

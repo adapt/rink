@@ -1,4 +1,5 @@
 use super::codec::{Codec, ReplyDecoder};
+use super::protocol::{ApiFunction, Settings};
 use anyhow::Result;
 use rink_core::MultiSequenceModel;
 use std::collections::VecDeque;
@@ -6,12 +7,17 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 pub(super) enum Output {
     Text(String),
-    Finished { reason: &'static str, tokens: usize },
+    Finished {
+        reason: &'static str,
+        tokens: usize,
+        calls: Vec<ApiFunction>,
+    },
     Failed(String),
 }
 
 pub(super) struct Job {
     pub prompt: Vec<u32>,
+    pub settings: Settings,
     pub limit: usize,
     pub output: mpsc::Sender<Output>,
     pub _permit: OwnedSemaphorePermit,
@@ -54,9 +60,16 @@ impl Active<'_> {
         };
 
         self.generated += 1;
-        let reason = if codec.is_stop(token) {
-            self.decoder.finish()?;
-            "stop"
+        let (reason, calls) = if codec.is_stop(token) {
+            let calls = self.decoder.finish(&self.job.settings)?;
+            (
+                if calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                },
+                calls,
+            )
         } else {
             if let Some(text) = self.decoder.push(token)? {
                 if self.job.output.try_send(Output::Text(text)).is_err() {
@@ -67,11 +80,12 @@ impl Active<'_> {
                 self.last_token = Some(token);
                 return Ok(false);
             }
-            "length"
+            ("length", Vec::new())
         };
         let _ = self.job.output.try_send(Output::Finished {
             reason,
             tokens: self.generated,
+            calls,
         });
         Ok(true)
     }
@@ -152,11 +166,11 @@ pub(super) fn run(
                     Ok(()) => {
                         let _ = admitted.send(Ok(()));
                         *slot = Some(Active {
+                            decoder: codec.decoder(&job.settings),
                             job,
                             offset: 0,
                             last_token: None,
                             generated: 0,
-                            decoder: codec.decoder(),
                         });
                         has_resident = true;
                         break;

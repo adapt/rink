@@ -106,7 +106,7 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         {"role":"assistant","content":"Hello"},
         {"role":"user","content":"Next"}
     ]);
-    let messages: Vec<TextMessage> = serde_json::from_value(history).unwrap();
+    let messages: Vec<Message> = serde_json::from_value(history).unwrap();
     let ink = crate::chat_fixture::tokenizer();
     let codec = Codec::Inkling(rink_inkling::chat::Codec::new(ink.clone()).unwrap());
     let expected = concat!(
@@ -117,7 +117,7 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         "<|message_user|><|content_text|>Next<|end_message|>"
     );
     assert_eq!(
-        codec.prompt(&messages).unwrap(),
+        codec.prompt(&messages, &Settings::default()).unwrap(),
         crate::chat_fixture::wire(&ink, expected)
     );
     let bonsai = crate::bonsai_chat_fixture::tokenizer();
@@ -128,15 +128,191 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
     assert_eq!(
-        codec.prompt(&messages).unwrap(),
+        codec.prompt(&messages, &Settings::default()).unwrap(),
         crate::bonsai_chat_fixture::wire(&bonsai, expected)
     );
     assert!(
-        serde_json::from_value::<TextMessage>(json!({
+        serde_json::from_value::<Message>(json!({
             "role":"user","content":[{"type":"image_url","image_url":{"url":"example"}}]
         }))
         .is_err()
     );
+}
+
+fn lookup_tool() -> Value {
+    json!({"type":"function","function":{"name":"lookup","description":"Look up a city",
+        "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})
+}
+
+#[test]
+fn api_tools_use_the_native_chat_declarations_and_result_framing() {
+    let request: Request = serde_json::from_value(json!({
+        "model":"tiny","messages":[{"role":"user","content":"Hello"}],
+        "tools":[lookup_tool()],"tool_choice":"auto","reasoning_effort":"low","stream":true
+    }))
+    .unwrap();
+    let settings =
+        Settings::new(request.tools, request.tool_choice, request.reasoning_effort).unwrap();
+    let ink = crate::chat_fixture::tokenizer();
+    let bonsai = crate::bonsai_chat_fixture::tokenizer();
+    let ink_codec = rink_inkling::chat::Codec::new(ink.clone()).unwrap();
+    let bonsai_codec = rink_bonsai::chat::Codec::new(bonsai.clone()).unwrap();
+    let ink_expected = ink_codec
+        .user_turn("Hello", None, Some(0.25), &settings.tools)
+        .unwrap();
+    let bonsai_expected = bonsai_codec
+        .user_turn_with_tools("Hello", true, 0.25, &settings.tools)
+        .unwrap();
+    let native_ink = r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"city":"Lima"}}<|end_message|>"#;
+    let native_bonsai = "<tool_call>\n<function=lookup>\n<parameter=city>\nLima\n</parameter>\n</function>\n</tool_call>";
+    let history: Vec<Message> = serde_json::from_value(json!([
+        {"role":"system","content":"Rules"},
+        {"role":"user","content":"Where?"},
+        {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"first",
+            "function":{"name":"lookup","arguments":r#"{"city":"Lima"}"#}}]},
+        {"role":"tool","tool_call_id":"first","content":"Result: Peru"}
+    ]))
+    .unwrap();
+    for (codec, expected, reply, tokenizer, result) in [
+        (
+            Codec::Inkling(ink_codec),
+            ink_expected,
+            native_ink,
+            &ink,
+            "<|message_tool|>lookup<|content_text|>Result: Peru<|end_message|>",
+        ),
+        (
+            Codec::Bonsai(bonsai_codec),
+            bonsai_expected,
+            native_bonsai,
+            &bonsai,
+            "<tool_response>\nResult: Peru\n</tool_response>",
+        ),
+    ] {
+        assert_eq!(
+            codec.prompt(&request.messages, &settings).unwrap(),
+            expected
+        );
+        let rendered = tokenizer
+            .decode(&codec.prompt(&history, &settings).unwrap(), false)
+            .unwrap();
+        assert!(
+            rendered.contains("Rules") && rendered.contains(result),
+            "{rendered}"
+        );
+        let mut decoder = codec.decoder(&settings);
+        if matches!(codec, Codec::Bonsai(_)) {
+            decoder
+                .push(tokenizer.token_to_id("</think>").unwrap())
+                .unwrap();
+        }
+        for token in tokenizer.encode(reply, false).unwrap().get_ids() {
+            assert!(decoder.push(*token).unwrap().is_none());
+        }
+        let calls = decoder.finish(&settings).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
+        assert_eq!(calls[0].arguments, r#"{"city":"Lima"}"#);
+        let disabled = Settings::new(
+            serde_json::from_value(json!([lookup_tool()])).unwrap(),
+            ToolChoice::None,
+            ReasoningEffort::None,
+        )
+        .unwrap();
+        assert!(disabled.tools.is_empty());
+        let mut decoder = codec.decoder(&disabled);
+        for token in tokenizer.encode(reply, false).unwrap().get_ids() {
+            decoder.push(*token).unwrap();
+        }
+        assert!(decoder.finish(&disabled).is_err());
+    }
+}
+
+#[test]
+fn tool_history_matches_each_result_to_one_call_in_its_round() {
+    let call =
+        |id, name| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
+    let calls = json!({"role":"assistant","tool_calls":[call("a","left"),call("b","right")]});
+    let result = |id| json!({"role":"tool","tool_call_id":id,"content":"ok"});
+    let messages: Vec<Message> =
+        serde_json::from_value(json!([calls, result("b"), result("a")])).unwrap();
+    assert!(matches!(protocol::history(&messages).unwrap().last(),
+        Some(rink_core::chat::ChatTurn::ToolResults(results)) if results == &[("right","ok"),("left","ok")]));
+    for invalid in [
+        json!([result("a")]),
+        json!([calls, result("a")]),
+        json!([calls, result("a"), result("a")]),
+        json!([calls,{"role":"user","content":"next"}]),
+        json!([{"role":"assistant","tool_calls":[call("a","left"),call("a","right")]}]),
+        json!([{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"x","arguments":"[]"}}]},result("a")]),
+    ] {
+        let messages: Vec<Message> = serde_json::from_value(invalid).unwrap();
+        assert!(protocol::history(&messages).is_err());
+    }
+}
+
+#[test]
+fn completions_return_client_tool_calls_in_json_and_sse() {
+    use axum::body::to_bytes;
+    let (jobs, mut submissions) = mpsc::channel::<Submission>(1);
+    let app = Arc::new(App {
+        name: "tiny".into(),
+        codec: Arc::new(Codec::Inkling(
+            rink_inkling::chat::Codec::new(crate::chat_fixture::tokenizer()).unwrap(),
+        )),
+        context: 4096,
+        pool_tokens: 4096,
+        jobs,
+        capacity: Arc::new(Semaphore::new(1)),
+        next_id: AtomicU64::new(1),
+        started: 0,
+    });
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+        let worker = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (job, admitted) = submissions.recv().await.unwrap();
+                assert_eq!(job.settings.tools[0]["name"], "lookup");
+                admitted.send(Ok(())).unwrap();
+                let calls = vec![ApiFunction { name:"lookup".into(), arguments:r#"{"city":"Lima"}"#.into() }];
+                job.output.send(Output::Finished { reason:"tool_calls", tokens:12, calls }).await.unwrap();
+            }
+        });
+        for streaming in [false, true] {
+            let mut body = json!({"model":"tiny","max_tokens":128,"messages":[{"role":"user","content":"Where?"}],
+                "tools":[lookup_tool()],"tool_choice":"auto","stream":streaming});
+            if streaming {
+                body["stream_options"] = json!({"include_usage":true});
+            }
+            let request = serde_json::from_value(body).unwrap();
+            let response = complete(State(app.clone()), Ok(Json(request))).await.unwrap_or_else(|e| panic!("{}", e.2));
+            let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+            let call = if streaming {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let mut data = text.lines().filter_map(|line| line.strip_prefix("data: ")).collect::<Vec<_>>();
+                assert_eq!(data.pop(), Some("[DONE]"));
+                let chunks = data.into_iter().map(|s| serde_json::from_str::<Value>(s).unwrap()).collect::<Vec<_>>();
+                assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+                assert_eq!(chunks[2]["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(chunks[3]["usage"]["completion_tokens"], 12);
+                let call = chunks[1]["choices"][0]["delta"]["tool_calls"][0].clone();
+                assert_eq!(call["index"], 0);
+                call
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let choice = &body["choices"][0];
+                assert_eq!(choice["finish_reason"], "tool_calls");
+                assert_eq!(choice["message"]["content"], Value::Null);
+                assert_eq!(body["usage"]["completion_tokens"],12);
+                let call = choice["message"]["tool_calls"][0].clone();
+                assert!(call.get("index").is_none());
+                call
+            };
+            assert!(!call["id"].as_str().unwrap().is_empty());
+            assert_eq!(call["type"],"function");
+            assert_eq!(call["function"],json!({"name":"lookup","arguments":r#"{"city":"Lima"}"#}));
+        }
+        worker.await.unwrap();
+    });
 }
 
 #[derive(Default)]
@@ -218,6 +394,7 @@ fn memory_pressure_waits_for_a_release_and_rejects_only_a_job_that_cannot_fit_al
         let (output, events) = mpsc::channel(16);
         let (admit, admission) = oneshot::channel();
         let job = Job {
+            settings: Settings::default(),
             prompt: vec![token],
             limit,
             output,
@@ -258,6 +435,7 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
         let (output, receiver) = mpsc::channel(buffer);
         jobs.try_send((
             Job {
+                settings: Settings::default(),
                 prompt: vec![token; prompt_len],
                 limit,
                 output,
@@ -302,7 +480,7 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
                 .expect("reply must end with a finish event")
             {
                 Output::Text(delta) => text.push_str(&delta),
-                Output::Finished { reason, tokens } => {
+                Output::Finished { reason, tokens, .. } => {
                     assert_eq!((reason, tokens), ("length", expected.len()));
                     break;
                 }

@@ -1,7 +1,7 @@
 //! Bonsai's native chat template and XML-style function calls.
 //! Framing belongs to this model; host tool execution is shared by the CLI.
 use anyhow::{Context, Result, bail, ensure};
-use rink_core::chat::{Invocation, ToolCodec};
+use rink_core::chat::{ChatTurn, FunctionCall, Invocation, ToolCodec, valid_tool_name};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use tokenizers::{AddedToken, Tokenizer};
@@ -106,6 +106,10 @@ impl Codec {
         self.text(out, "\n")
     }
     fn assistant(&self, out: &mut Vec<u32>, effort: f32) -> Result<()> {
+        ensure!(
+            effort.is_finite() && (0.0..=0.99).contains(&effort),
+            "reasoning effort must be in 0..=0.99"
+        );
         out.push(self.start);
         self.text(out, "assistant\n")?;
         out.push(self.think);
@@ -130,58 +134,9 @@ impl Codec {
         effort: f32,
         tools: &[Value],
     ) -> Result<Vec<u32>> {
-        ensure!(
-            effort.is_finite() && (0.0..=0.99).contains(&effort),
-            "reasoning effort must be in 0..=0.99"
-        );
         let mut out = Vec::new();
         if first {
-            let instructions = match effort {
-                e if e >= 2.0 / 3.0 => {
-                    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
-                }
-                e if e > 0.0 && e < 1.0 / 3.0 => {
-                    "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
-                }
-                _ => "",
-            };
-            if tools.is_empty() {
-                if !instructions.is_empty() {
-                    self.message(&mut out, "system", instructions)?;
-                }
-            } else {
-                out.push(self.start);
-                self.text(&mut out, "system\n")?;
-                if !instructions.is_empty() {
-                    self.text(&mut out, instructions)?;
-                    self.text(&mut out, "\n\n")?;
-                }
-                self.text(
-                    &mut out,
-                    "# Tools\n\nYou have access to the following functions:\n\n<tools>",
-                )?;
-                for tool in tools {
-                    let mut function = tool.clone();
-                    function
-                        .as_object_mut()
-                        .context("tool definition must be an object")?
-                        .remove("type");
-                    self.text(&mut out, "\n")?;
-                    self.text(
-                        &mut out,
-                        &template_json(&json!({"type":"function", "function":function}))?,
-                    )?;
-                }
-                self.text(&mut out, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n")?;
-                out.push(self.call);
-                self.text(&mut out, "\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n")?;
-                out.push(self.end_call);
-                self.text(&mut out, "\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ")?;
-                out.extend([self.call, self.end_call]);
-                self.text(&mut out, " XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")?;
-                out.push(self.end);
-                self.text(&mut out, "\n")?;
-            }
+            self.preamble(&mut out, effort, tools, "")?;
         } else {
             self.text(&mut out, "\n")?;
         }
@@ -189,6 +144,71 @@ impl Codec {
         self.assistant(&mut out, effort)?;
         Ok(out)
     }
+    fn preamble(
+        &self,
+        out: &mut Vec<u32>,
+        effort: f32,
+        tools: &[Value],
+        system: &str,
+    ) -> Result<()> {
+        let instructions = match effort {
+            e if e >= 2.0 / 3.0 => {
+                "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+            }
+            e if e > 0.0 && e < 1.0 / 3.0 => {
+                "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+            }
+            _ => "",
+        };
+        if tools.is_empty() {
+            let content = [instructions, system]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !content.is_empty() {
+                self.message(out, "system", &content)?;
+            }
+        } else {
+            out.push(self.start);
+            self.text(out, "system\n")?;
+            if !instructions.is_empty() {
+                self.text(out, instructions)?;
+                self.text(out, "\n\n")?;
+            }
+            self.text(
+                out,
+                "# Tools\n\nYou have access to the following functions:\n\n<tools>",
+            )?;
+            for tool in tools {
+                let mut function = tool.clone();
+                function
+                    .as_object_mut()
+                    .context("tool definition must be an object")?
+                    .remove("type");
+                self.text(out, "\n")?;
+                self.text(
+                    out,
+                    &template_json(&json!({"type":"function", "function":function}))?,
+                )?;
+            }
+            self.text(out, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n")?;
+            out.push(self.call);
+            self.text(out, "\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n")?;
+            out.push(self.end_call);
+            self.text(out, "\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ")?;
+            out.extend([self.call, self.end_call]);
+            self.text(out, " XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")?;
+            if !system.is_empty() {
+                self.text(out, "\n\n")?;
+                self.text(out, system)?;
+            }
+            out.push(self.end);
+            self.text(out, "\n")?;
+        }
+        Ok(())
+    }
+
     pub fn tool_codec(&self, effort: f32) -> ToolFormat<'_> {
         ToolFormat {
             codec: self,
@@ -198,27 +218,75 @@ impl Codec {
 
     /// Render text-only history with the template's thinking-disabled generation prefix.
     pub fn text_prompt(&self, messages: &[rink_core::chat::TextMessage]) -> Result<Vec<u32>> {
-        use rink_core::chat::TextRole;
+        self.chat_prompt(
+            &messages.iter().map(ChatTurn::from).collect::<Vec<_>>(),
+            0.0,
+            &[],
+        )
+    }
+
+    pub fn chat_prompt(
+        &self,
+        turns: &[ChatTurn<'_>],
+        effort: f32,
+        tools: &[Value],
+    ) -> Result<Vec<u32>> {
         let mut out = Vec::new();
-        for (index, message) in messages.iter().enumerate() {
-            match message.role {
-                TextRole::System => {
-                    ensure!(index == 0, "Bonsai expects a system message at the start");
-                    if !message.content.trim().is_empty() {
-                        self.message(&mut out, "system", &message.content)?;
-                    }
-                }
-                TextRole::User => self.message(&mut out, "user", &message.content)?,
-                TextRole::Assistant => {
+        let (system, turns) = match turns {
+            [ChatTurn::System(system), rest @ ..] => (system.trim(), rest),
+            _ => ("", turns),
+        };
+        self.preamble(&mut out, effort, tools, system)?;
+        let format = self.tool_codec(effort);
+        for turn in turns {
+            match turn {
+                ChatTurn::System(_) => bail!("Bonsai expects a system message at the start"),
+                ChatTurn::User(text) => self.message(&mut out, "user", text)?,
+                ChatTurn::Assistant { text, calls } => {
                     self.assistant(&mut out, 0.0)?;
-                    self.text(&mut out, message.content.trim())?;
+                    self.text(&mut out, text.trim())?;
+                    for (index, call) in calls.iter().enumerate() {
+                        if index > 0 {
+                            self.text(&mut out, "\n")?;
+                        } else if !text.trim().is_empty() {
+                            self.text(&mut out, "\n\n")?;
+                        }
+                        self.history_call(&mut out, call)?;
+                    }
+                    out.push(self.end);
+                    self.text(&mut out, "\n")?;
+                }
+                ChatTurn::ToolResults(results) => {
+                    out.push(self.start);
+                    self.text(&mut out, "user")?;
+                    for &(name, content) in results {
+                        out.extend(format.tool_result(name, content)?);
+                    }
                     out.push(self.end);
                     self.text(&mut out, "\n")?;
                 }
             }
         }
-        self.assistant(&mut out, 0.0)?;
+        self.assistant(&mut out, effort)?;
         Ok(out)
+    }
+
+    fn history_call(&self, out: &mut Vec<u32>, call: &FunctionCall) -> Result<()> {
+        ensure!(valid_tool_name(&call.name), "invalid tool name");
+        out.push(self.call);
+        self.text(out, &format!("\n<function={}>\n", call.name))?;
+        for (key, value) in &call.arguments {
+            ensure!(valid_tool_name(key), "invalid parameter name");
+            self.text(out, &format!("<parameter={key}>\n"))?;
+            match value.as_str() {
+                Some(text) => self.text(out, text)?,
+                None => self.text(out, &template_json(value)?)?,
+            }
+            self.text(out, "\n</parameter>\n")?;
+        }
+        self.text(out, "</function>\n")?;
+        out.push(self.end_call);
+        Ok(())
     }
     pub fn parser(&self, effort: f32, tools: &[Value]) -> ResponseParser {
         ResponseParser {
@@ -422,20 +490,13 @@ impl ResponseParser {
         Ok(std::mem::take(&mut self.calls))
     }
 }
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-}
 fn function_header(text: &str) -> Result<(String, &str)> {
     let text = text
         .trim()
         .strip_prefix("<function=")
         .context("expected <function=name>")?;
     let (name, body) = text.split_once('>').context("incomplete function header")?;
-    ensure!(valid_name(name), "invalid tool name");
+    ensure!(valid_tool_name(name), "invalid tool name");
     Ok((name.to_owned(), body))
 }
 fn arguments(mut body: &str, schema: Option<&Value>) -> Result<Value> {
@@ -453,7 +514,7 @@ fn arguments(mut body: &str, schema: Option<&Value>) -> Result<Value> {
             .split_once('>')
             .context("incomplete parameter header")?;
         ensure!(
-            valid_name(name) && !args.contains_key(name),
+            valid_tool_name(name) && !args.contains_key(name),
             "invalid or duplicate parameter name"
         );
         let (raw, rest) = rest

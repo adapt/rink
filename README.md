@@ -89,12 +89,17 @@ With both settings omitted, local clients can use any placeholder key.
 Rink binds to loopback by default. For remote access, use an SSH tunnel or HTTPS.
 
 Multiple clients can stream concurrently. Each request supplies its own message
-history, including prior assistant replies, and ends with a user message. The
-server supports text chat with greedy decoding, JSON or SSE responses,
+history and ends with a user message or the results of an assistant's tool calls.
+The server supports text chat with greedy decoding, JSON or SSE responses,
 `max_completion_tokens` (also `max_tokens`), and streaming usage counts.
 The default reply allowance is 16,384 tokens or the remaining context, whichever is
-smaller. Images, tools, and sampling options beyond greedy decoding are outside
-the current server API.
+smaller. Set `reasoning_effort` to `none` (default), `low`, `medium`, or `high`.
+
+Pass OpenAI-style function definitions in `tools`. With `tool_choice: "auto"`
+(default), the model can answer directly or return calls with
+`finish_reason: "tool_calls"`. The client executes each call and sends its result
+as a `tool` message with the matching `tool_call_id`. Use `tool_choice: "none"`
+to disable calls for a turn. Forced calls and strict schemas are unsupported.
 
 The default context is 262,144 tokens, the same as interactive chat. The model
 keeps a pool of full-attention keys and values in GPU memory. Each chat takes

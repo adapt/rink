@@ -3,7 +3,7 @@
 //! tool replies: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja
 use anyhow::{Context, Result, bail, ensure};
 pub use rink_core::chat::Invocation;
-use rink_core::chat::ToolCodec;
+use rink_core::chat::{ChatTurn, ToolCodec, valid_tool_name};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -126,26 +126,7 @@ impl Codec {
     ) -> Result<Vec<u32>> {
         let mut out = Vec::new();
         if let Some(effort) = effort {
-            ensure!(
-                effort.is_finite() && (0.0..=0.99).contains(&effort),
-                "reasoning effort must be in 0..=0.99"
-            );
-            if !tools.is_empty() {
-                self.message(
-                    &mut out,
-                    self.special.system,
-                    "tool_declare",
-                    self.special.xml,
-                    &serde_json::to_string(tools)?,
-                )?;
-            }
-            self.message(
-                &mut out,
-                self.special.system,
-                "",
-                self.special.text,
-                &format!("Thinking effort level: {effort}"),
-            )?;
+            self.preamble(&mut out, effort, tools)?;
         }
         if let Some(tokens) = image_tokens {
             ensure!(
@@ -164,8 +145,32 @@ impl Codec {
         Ok(out)
     }
 
+    fn preamble(&self, out: &mut Vec<u32>, effort: f32, tools: &[Value]) -> Result<()> {
+        ensure!(
+            effort.is_finite() && (0.0..=0.99).contains(&effort),
+            "reasoning effort must be in 0..=0.99"
+        );
+        if !tools.is_empty() {
+            self.message(
+                out,
+                self.special.system,
+                "tool_declare",
+                self.special.xml,
+                &serde_json::to_string(tools)?,
+            )?;
+        }
+        self.message(
+            out,
+            self.special.system,
+            "",
+            self.special.text,
+            &format!("Thinking effort level: {effort}"),
+        )?;
+        Ok(())
+    }
+
     pub fn tool_result(&self, name: &str, content: &str) -> Result<Vec<u32>> {
-        ensure!(valid_name(name), "invalid tool name");
+        ensure!(valid_tool_name(name), "invalid tool name");
         let mut out = Vec::new();
         self.message(
             &mut out,
@@ -179,24 +184,48 @@ impl Codec {
 
     /// Render a self-contained text chat, including prior assistant turns.
     pub fn text_prompt(&self, messages: &[rink_core::chat::TextMessage]) -> Result<Vec<u32>> {
-        use rink_core::chat::TextRole;
+        self.chat_prompt(
+            &messages.iter().map(ChatTurn::from).collect::<Vec<_>>(),
+            0.0,
+            &[],
+        )
+    }
+
+    pub fn chat_prompt(
+        &self,
+        turns: &[ChatTurn<'_>],
+        effort: f32,
+        tools: &[Value],
+    ) -> Result<Vec<u32>> {
         let mut out = Vec::new();
-        self.message(
-            &mut out,
-            self.special.system,
-            "",
-            self.special.text,
-            "Thinking effort level: 0",
-        )?;
-        for message in messages {
-            let author = match message.role {
-                TextRole::System => self.special.system,
-                TextRole::User => self.special.user,
-                TextRole::Assistant => self.special.model,
-            };
-            self.message(&mut out, author, "", self.special.text, &message.content)?;
-            if message.role == TextRole::Assistant {
-                out.push(self.eos());
+        let s = &self.special;
+        self.preamble(&mut out, effort, tools)?;
+        for turn in turns {
+            match turn {
+                ChatTurn::System(text) => self.message(&mut out, s.system, "", s.text, text)?,
+                ChatTurn::User(text) => self.message(&mut out, s.user, "", s.text, text)?,
+                ChatTurn::Assistant { text, calls } => {
+                    if !text.is_empty() || calls.is_empty() {
+                        self.message(&mut out, s.model, "", s.text, text)?;
+                    }
+                    for call in calls {
+                        ensure!(valid_tool_name(&call.name), "invalid tool name");
+                        let body = serde_json::json!({"name":call.name,"args":call.arguments});
+                        self.message(
+                            &mut out,
+                            s.model,
+                            &call.name,
+                            s.invoke_json,
+                            &body.to_string(),
+                        )?;
+                    }
+                    out.push(self.eos());
+                }
+                ChatTurn::ToolResults(results) => {
+                    for &(name, text) in results {
+                        out.extend(self.tool_result(name, text)?);
+                    }
+                }
             }
         }
         Ok(out)
@@ -205,7 +234,7 @@ impl Codec {
     /// The release template permits image parts on named tool messages. The
     /// processor expands the image marker to one placeholder per visual tile.
     pub fn tool_image(&self, name: &str, image_tokens: usize) -> Result<Vec<u32>> {
-        ensure!(valid_name(name), "invalid tool name");
+        ensure!(valid_tool_name(name), "invalid tool name");
         ensure!(
             image_tokens > 0
                 && image_tokens
@@ -221,14 +250,6 @@ impl Codec {
         out.push(self.special.end);
         Ok(out)
     }
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,7 +323,7 @@ impl ResponseParser {
                     let name = decode(&tokens)?;
                     ensure!(
                         if channel == Channel::Tool {
-                            valid_name(&name)
+                            valid_tool_name(&name)
                         } else {
                             name.is_empty()
                         },
