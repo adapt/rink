@@ -3,7 +3,7 @@
 This crate runs the language model from PrismML's
 [official Hadamard-aware MLX pack](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit/tree/aa432fd0e17612f6684e728d4d3c42b6656bcabb).
 It owns the model configuration, weight layout, chat format, forward pass, and
-Metal kernels. It uses the shared `rink-core` accelerator and checkpoint APIs.
+Metal and CUDA kernels. It uses the shared `rink-core` accelerator and checkpoint APIs.
 It has no dependency on the Inkling crate or on a Python runtime.
 
 See the [M4 Max measurements](../../benchmarks/bonsai.md) for measured throughput,
@@ -83,7 +83,7 @@ invalid requests, and reset. It compares greedy tokens and all saved logits.
 FP16 reductions can differ between runtimes; the test uses an explicit numerical
 tolerance. This is not a claim of bitwise parity with MLX.
 
-Run the model tests on a Mac with Metal:
+Run the model tests on Apple silicon or a supported NVIDIA GPU.
 
 ```sh
 cargo test -p rink-bonsai -- --include-ignored --test-threads=1

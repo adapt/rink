@@ -495,6 +495,21 @@ impl<A: Accelerator> Inkling<A> {
             )?;
             return Ok(y);
         }
+        if self.device.kind() == rink_core::AcceleratorKind::Cuda
+            && !vectorized
+            && w.dtype == 1
+            && matches!(cols, 2304 | 4608)
+        {
+            self.run(
+                "matvec_bf16_cooperative",
+                &[&y, &w.buffer, x],
+                &[rows, cols, w.dtype, 1, offset],
+                &[],
+                rows * 256,
+                256,
+            )?;
+            return Ok(y);
+        }
         self.run(
             match (vectorized, w.dtype, cols) {
                 (false, 1, 2304) => "matvec_scalar_bf16_2304",

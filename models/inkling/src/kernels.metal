@@ -101,6 +101,9 @@ kernel void matmul_tiled(device float* y [[buffer(0)]], device const uchar* w [[
 }
 // Four-wide staging with the original ordered matrix accumulation.
 kernel void matmul_packed(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]], constant Params& p [[buffer(15)]], uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    cuda_dense_tile(y,w,x,p);
+#else
     threadgroup float a[16*32],b[32*32],result[8*64];
     uint row_tiles=(p.u[0]+31)/32,row=(group%row_tiles)*32,token=(group/row_tiles)*16;
     uint sg=tid/32,ar=(sg/4)*8,bc=(sg%4)*8;
@@ -122,6 +125,7 @@ kernel void matmul_packed(device float* y [[buffer(0)]], device const uchar* w [
     }
     simdgroup_store(sum,result+sg*64,8);threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=lane;i<64;i+=32){uint t=token+ar+i/8,r=row+bc+i%8;if(t<p.u[3] && r<p.u[0])y[t*p.u[0]+r]=result[sg*64+i];}
+#endif
 }
 // width, rows, weighted; epsilon
 kernel void rms(device float* y [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]], constant Params& p [[buffer(15)]], uint t [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -567,7 +571,12 @@ kernel void attention_partition_wide(device float* out [[buffer(0)]], device con
 // them in the original order, reusing the partition's initial cache slot.
 // p.u[11] is the query-token offset within the full batch. The partials start
 // at zero for every group; Q/relative inputs and fresh KV retain their full batch.
-kernel void attention_partition_prefetch(device float* out [[buffer(0)]], device const float* q [[buffer(1)]], device const uchar* keys [[buffer(2)]], device const uchar* values [[buffer(3)]], device const float* new_keys [[buffer(4)]], device const float* new_values [[buffer(5)]], device const float* rel [[buffer(6)]], device const float* profiles [[buffer(7)]] KV_TABLE(8), constant Params& p [[buffer(15)]], uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void attention_partition_prefetch(device float* out [[buffer(0)]], device const float* q [[buffer(1)]], device const uchar* keys [[buffer(2)]], device const uchar* values [[buffer(3)]], device const float* new_keys [[buffer(4)]], device const float* new_values [[buffer(5)]], device const float* rel [[buffer(6)]], device const float* profiles [[buffer(7)]] KV_TABLE(8), constant Params& p [[buffer(15)]], uint grid_item [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    uint group=cuda_cache_group(grid_item,p.u[8]);
+#else
+    uint group=grid_item;
+#endif
     threadgroup float scores[128], maxima[4], totals[4];
     uint parts=p.u[8], query=group/parts+p.u[11]*p.u[0], part=group%parts, h=query%p.u[0], token=query/p.u[0], d=p.u[2];
     uint pos=p.u[3]+token,n=min(pos+1,p.u[4]),start=part*128,kh=h/(p.u[0]/p.u[1]),sg=tid/32;
@@ -816,6 +825,9 @@ kernel void expert_matmul_m32k32(device float* y [[buffer(0)]], device const uch
 // Reuse the exact decode table already held for this NVFP4 matrix (buffer 7).
 // NVFP4 input widths are multiples of 16, so every valid vector is complete.
 kernel void expert_matmul_nvfp4(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const uchar* scales [[buffer(2)]], device const float* factors [[buffer(3)]], device const float* x [[buffer(4)]], device const uint* groups [[buffer(5)]], device const uint* tiles [[buffer(6)]], device const float* table [[buffer(7)]], constant Params& p [[buffer(15)]], uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    cuda_expert_tile(y,w,scales,x,groups,tiles,table,p);
+#else
     uint row_tiles=(p.u[0]+31)/32,tile=group/row_tiles;if(tile>=tiles[0])return;
     uint row=(group%row_tiles)*32,expert=tiles[1+2*tile],first=tiles[2+2*tile],stride=p.u[5]+1,count=groups[expert*stride],cols=p.u[1],sg=tid/32;
     threadgroup float a[256],b[32*32],result[4*64];
@@ -836,6 +848,7 @@ kernel void expert_matmul_nvfp4(device float* y [[buffer(0)]], device const ucha
     }
     simdgroup_store(sum,result+sg*64,8);threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=lane;i<64;i+=32){uint t=first+i/8,r=row+sg*8+i%8;if(t<count && r<p.u[0]){uint slot=groups[expert*stride+1+t];y[slot*p.u[0]+r]=result[sg*64+i];}}
+#endif
 }
 
 // experts; table[experts,256,16]. This is only dispatched when loading weights.
@@ -927,3 +940,9 @@ kernel void matvec_bf16_3072(device float* y [[buffer(0)]], device const uchar* 
     for(uint c=lane*4;c<cols;c+=128){float4 v=*((device const float4*)(x+p.u[4]+c));sum+=dot(weight4(w,row*cols+c,1u),v);}
     sum=simd_sum(sum);if(lane==0)y[row]=sum;
 }
+
+#ifdef RINK_CUDA
+kernel void matvec_bf16_cooperative(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]], constant Params& p [[buffer(15)]]) {
+    cuda_bf16_row(y,w,x+p.u[4],p.u[1],p.u[0]);
+}
+#endif

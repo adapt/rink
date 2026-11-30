@@ -1,15 +1,18 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 use rink_core::{Accelerator, AutoregressiveModel};
+#[cfg(target_os = "linux")]
+use rink_cuda::{Cuda as Device, CudaBuffer as DeviceBuffer};
 use rink_inkling::{
     Inkling, KvCachePrecision,
     kernels::{Kernels, Params},
 };
-use rink_metal::{Metal, MetalBuffer};
+#[cfg(target_os = "macos")]
+use rink_metal::{Metal as Device, MetalBuffer as DeviceBuffer};
 
-fn upload(d: &mut Metal, values: &[f32]) -> MetalBuffer {
+fn upload(d: &mut Device, values: &[f32]) -> DeviceBuffer {
     d.upload(bytemuck::cast_slice(values)).unwrap()
 }
-fn upload_cache(d: &mut Metal, values: &[f32], fp16: bool) -> MetalBuffer {
+fn upload_cache(d: &mut Device, values: &[f32], fp16: bool) -> DeviceBuffer {
     if fp16 {
         d.upload(
             &values
@@ -22,7 +25,7 @@ fn upload_cache(d: &mut Metal, values: &[f32], fp16: bool) -> MetalBuffer {
         upload(d, values)
     }
 }
-fn read(d: &mut Metal, b: &MetalBuffer) -> Vec<f32> {
+fn read(d: &mut Device, b: &DeviceBuffer) -> Vec<f32> {
     d.read(b)
         .unwrap()
         .chunks_exact(4)
@@ -40,9 +43,9 @@ fn close(a: &[f32], b: &[f32], tol: f32) {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn parallel_convolution_preserves_order_history_and_reset() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let kernels = Kernels::compile(&mut d).unwrap();
     let vals = |n: usize, phase: usize| -> Vec<f32> {
         (0..n)
@@ -134,9 +137,9 @@ fn parallel_convolution_preserves_order_history_and_reset() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn fused_residual_convolution_preserves_mixtures_history_chunks_and_reset() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     for channels in [1usize, 17, 129] {
         for taps in [1usize, 4, 7] {
@@ -246,9 +249,9 @@ fn fused_residual_convolution_preserves_mixtures_history_chunks_and_reset() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn parallel_routing_keeps_nonfinite_candidates_in_bounds() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     for nan_logits in [false, true] {
         let logits = upload(&mut d, &[if nan_logits { f32::NAN } else { 0. }; 33]);
@@ -281,9 +284,9 @@ fn parallel_routing_keeps_nonfinite_candidates_in_bounds() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn grouped_and_fused_experts_match_vectors_with_sparse_routes_and_partial_tiles() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let experts = 37usize;
     let top = 3usize;
@@ -658,9 +661,9 @@ fn grouped_and_fused_experts_match_vectors_with_sparse_routes_and_partial_tiles(
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn fused_controllers_match_separate_projections_for_dtypes_and_tiles() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     for (width, rank) in [(17usize, 7usize), (132, 64), (129, 35), (2304, 64)] {
         for batch in [1usize, 3, 9] {
@@ -778,9 +781,9 @@ fn fused_controllers_match_separate_projections_for_dtypes_and_tiles() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn parallel_routing_preserves_ties_bias_and_mixture_weights() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     for n in [1usize, 3, 31, 32, 33, 128, 256] {
         for top in [n.min(8), n.min(32)] {
@@ -824,9 +827,9 @@ fn parallel_routing_preserves_ties_bias_and_mixture_weights() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn wide_normalization_matches_reference_with_zero_rows_and_tails() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     for width in [1usize, 17, 128, 513, 2304, 8192] {
         let x: Vec<_> = (0..3 * width)
@@ -885,9 +888,9 @@ fn wide_normalization_matches_reference_with_zero_rows_and_tails() {
 
 // These tests are explicit hardware tests, never silently passed when no GPU exists.
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn parallel_residual_reads_match_single_simd_with_offsets_and_tails() {
-    let mut device = Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for spread in [false, true] {
         for width in [17, 127, 128, 129, 2304] {
@@ -968,7 +971,7 @@ fn parallel_residual_reads_match_single_simd_with_offsets_and_tails() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU; run cargo test --workspace -- --include-ignored"]
+#[ignore = "requires a GPU; run cargo test --workspace -- --include-ignored"]
 fn tiny_decoder_matches_scalar_reference_and_reset() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
     #[derive(serde::Deserialize)]
@@ -983,7 +986,7 @@ fn tiny_decoder_matches_scalar_reference_and_reset() {
         })
         .unwrap();
         let mut model =
-            Inkling::load_with_kv_cache(Metal::new().unwrap(), &path, e.tokens.len(), precision)
+            Inkling::load_with_kv_cache(Device::new().unwrap(), &path, e.tokens.len(), precision)
                 .unwrap();
         let mut allocations = 0;
         for (i, (&id, expected)) in e.tokens.iter().zip(&e.logits).enumerate() {
@@ -1012,9 +1015,9 @@ fn tiny_decoder_matches_scalar_reference_and_reset() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn native_quantized_experts_match_scalar_values() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     // All 16 FP4 codes, with asymmetric signs, block scales and per-expert factors.
     let packed: Vec<u8> = (0..32)
@@ -1142,9 +1145,9 @@ fn native_quantized_experts_match_scalar_values() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn routing_bias_selects_experts_without_changing_mixture_weights() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let logits = upload(&mut d, &[0., 1., -1.]);
     let bias = upload(&mut d, &[0., -10., 10.]);
@@ -1170,9 +1173,9 @@ fn routing_bias_selects_experts_without_changing_mixture_weights() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn matvec_handles_bfloat16_and_non_aligned_dimensions() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let x: Vec<f32> = (0..37).map(|i| (i as f32).cos()).collect();
     let w: Vec<half::bf16> = (0..111)
@@ -1202,14 +1205,14 @@ fn matvec_handles_bfloat16_and_non_aligned_dimensions() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn prefill_and_gpu_sampling_match_scalar_reference_across_reset() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/tiny/expected-f16.json")).unwrap();
     let tokens: Vec<u32> = serde_json::from_value(expected["tokens"].clone()).unwrap();
     let logits: Vec<Vec<f32>> = serde_json::from_value(expected["logits"].clone()).unwrap();
-    let mut model = Inkling::load(Metal::new().unwrap(), &path, tokens.len()).unwrap();
+    let mut model = Inkling::load(Device::new().unwrap(), &path, tokens.len()).unwrap();
     assert!(model.prefill(&[]).is_err());
     assert!(model.prefill(&[tokens[0], 999]).is_err());
     assert_eq!(model.position(), 0);
@@ -1237,9 +1240,9 @@ fn prefill_and_gpu_sampling_match_scalar_reference_across_reset() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn gpu_argmax_handles_ties_tail_and_nonfinite_values() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let mut values = vec![-5.; 2059];
     values[1023] = 9.;
@@ -1283,9 +1286,9 @@ fn gpu_argmax_handles_ties_tail_and_nonfinite_values() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn vectorized_dense_projection_handles_row_and_column_tiles() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let (rows, cols) = (131, 132);
     let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.2).cos()).collect();
@@ -1321,9 +1324,9 @@ fn vectorized_dense_projection_handles_row_and_column_tiles() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn partitioned_attention_matches_scalar_with_tails_ring_and_causal_chunks() {
-    let mut device = Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for fp16 in [false, true] {
         let round = |x| {
@@ -1619,9 +1622,9 @@ fn partitioned_attention_matches_scalar_with_tails_ring_and_causal_chunks() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn kv_cache_writes_round_and_preserve_ring_guards_at_long_positions() {
-    let mut device = Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for fp16 in [false, true] {
         let round = |x| {
@@ -1667,7 +1670,7 @@ fn kv_cache_writes_round_and_preserve_ring_guards_at_long_positions() {
                         round(input[token * channels + channel]);
                 }
             }
-            let read_cache = |d: &mut Metal, b: &MetalBuffer| -> Vec<f32> {
+            let read_cache = |d: &mut Device, b: &DeviceBuffer| -> Vec<f32> {
                 if fp16 {
                     d.read(b)
                         .unwrap()
@@ -1693,9 +1696,9 @@ fn kv_cache_writes_round_and_preserve_ring_guards_at_long_positions() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn matrix_prefill_matches_scalar_for_partial_tiles() {
-    let mut device = Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     let (batch, rows, cols) = (13, 19, 37);
     let x: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 0.2).cos()).collect();
@@ -1738,7 +1741,7 @@ fn matrix_prefill_matches_scalar_for_partial_tiles() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn batched_prefill_matches_token_steps_across_chunk_boundaries() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
     let temporary = std::env::temp_dir().join(format!(
@@ -1763,7 +1766,7 @@ fn batched_prefill_matches_token_steps_across_chunk_boundaries() {
         temporary.join("model.safetensors"),
     )
     .unwrap();
-    let mut model = Inkling::load(Metal::new().unwrap(), &temporary, 96).unwrap();
+    let mut model = Inkling::load(Device::new().unwrap(), &temporary, 96).unwrap();
     let tokens: Vec<u32> = (0..65).map(|i| (i * 7 % 14) as u32).collect();
     let reference: Vec<_> = tokens.iter().map(|&t| model.step(t).unwrap()).collect();
     for chunk_size in [2, 7, 31, 32, 33, 65] {
@@ -1799,7 +1802,7 @@ fn batched_prefill_matches_token_steps_across_chunk_boundaries() {
     let tokens: Vec<u32> = (0..10497).map(|i| (i * 7 % 14) as u32).collect();
     for precision in [KvCachePrecision::F16, KvCachePrecision::F32] {
         let mut model =
-            Inkling::load_with_kv_cache(Metal::new().unwrap(), &temporary, 12288, precision)
+            Inkling::load_with_kv_cache(Device::new().unwrap(), &temporary, 12288, precision)
                 .unwrap();
         let mut expected = None;
         for limit in [32, 64, 128, 256, 512, 1024, 2048, 4096] {
@@ -1831,7 +1834,7 @@ fn batched_prefill_matches_token_steps_across_chunk_boundaries() {
     let tail: Vec<u32> = (0..8193).map(|i| (i * 11 % 14) as u32).collect();
     for precision in [KvCachePrecision::F16, KvCachePrecision::F32] {
         let mut model =
-            Inkling::load_with_kv_cache(Metal::new().unwrap(), &temporary, 32768, precision)
+            Inkling::load_with_kv_cache(Device::new().unwrap(), &temporary, 32768, precision)
                 .unwrap();
         let mut expected = None;
         for limit in [32, 1024, 4096] {
@@ -1858,7 +1861,7 @@ fn batched_prefill_matches_token_steps_across_chunk_boundaries() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn large_context_shares_attention_workspace_and_reuses_it_after_reset() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny");
     let temporary = std::env::temp_dir().join(format!("rink-cache-memory-{}", std::process::id()));
@@ -1880,7 +1883,7 @@ fn large_context_shares_attention_workspace_and_reuses_it_after_reset() {
     let mut measurements = Vec::new();
     let mut expected: Option<Vec<f32>> = None;
     for capacity in [128, 262144] {
-        let mut model = Inkling::load(Metal::new().unwrap(), &temporary, capacity).unwrap();
+        let mut model = Inkling::load(Device::new().unwrap(), &temporary, capacity).unwrap();
         let loaded = model.accelerator().stats().allocated_bytes;
         model.accelerator_mut().reset_stats();
         let logits = model.prefill(&tokens).unwrap();
@@ -1923,9 +1926,9 @@ fn large_context_shares_attention_workspace_and_reuses_it_after_reset() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU and about 5 GiB for the unsplit 256K reference"]
+#[ignore = "requires a GPU and about 5 GiB for the unsplit 256K reference"]
 fn full_256k_attention_geometry_retrieves_the_first_token() {
-    let mut device = Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for (capacity, query_group) in [(65536usize, 128usize), (131072, 64), (262144, 32)] {
         let batch = 128;
@@ -2135,31 +2138,31 @@ fn full_256k_attention_geometry_retrieves_the_first_token() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn shared_query_attention_preserves_partials_and_group_tails() {
     shared_attention_preserves_partials(false, false);
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn shared_head_attention_preserves_ring_wraps_and_query_groups() {
     shared_attention_preserves_partials(true, false);
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn shared_full_queries_and_heads_preserve_partials_and_group_tails() {
     shared_attention_preserves_partials(false, true);
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn shared_local_queries_and_heads_preserve_partitions_and_ring_wraps() {
     shared_attention_preserves_partials(true, true);
 }
 
 fn shared_attention_preserves_partials(local: bool, queries_and_heads: bool) {
-    let mut device = Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     let (qh, kh, dim, rel_dim, extent) = (6, 2, 128, 17, 1024);
     for fp16 in [false, true] {
@@ -2341,9 +2344,9 @@ fn shared_attention_preserves_partials(local: bool, queries_and_heads: bool) {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn projection_scheduling_preserves_every_output_bit() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     // Wide exponents, cancellation, tails, dtype conversions, and nonzero input
     // offsets exercise arithmetic that a greedy-token comparison can miss.
@@ -2586,9 +2589,9 @@ fn projection_scheduling_preserves_every_output_bit() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn nvfp4_table_preserves_codes_scales_and_signed_zero() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let factors = [0.0f32, 1.0 / 7.0, 1.0, 1.0 / 4096.0, 4096.0];
     let f = upload(&mut d, &factors);
@@ -2643,9 +2646,9 @@ fn nvfp4_table_preserves_codes_scales_and_signed_zero() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn native_mxfp8_projections_preserve_all_bits_and_route_inputs() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let k = Kernels::compile(&mut d).unwrap();
     let (experts, top, rows) = (3usize, 2usize, 2304usize);
     for down in [false, true] {
@@ -2731,9 +2734,9 @@ fn native_mxfp8_projections_preserve_all_bits_and_route_inputs() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn native_prefill_experts_preserve_sparse_tiles_and_guards() {
-    let mut d = Metal::new().unwrap();
+    let mut d = Device::new().unwrap();
     let kernels = Kernels::compile(&mut d).unwrap();
     let (experts, rows, top) = (17usize, 2304usize, 8usize);
     for (format, down, name) in [

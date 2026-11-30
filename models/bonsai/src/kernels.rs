@@ -10,7 +10,7 @@ pub const SOURCE: KernelSource<'static> = KernelSource {
         "\n",
         include_str!("prefill.metal")
     )),
-    cuda: None,
+    cuda: rink_core::cuda_source!("kernels.cu"),
     subgroup_size: Some(32),
 };
 
@@ -21,7 +21,7 @@ pub const PAGED_SOURCE: KernelSource<'static> = KernelSource {
         "#define RINK_PAGED_KV 1\n",
         include_str!("kernels.metal")
     )),
-    cuda: None,
+    cuda: rink_core::cuda_source!("paged.cu"),
     subgroup_size: Some(32),
 };
 

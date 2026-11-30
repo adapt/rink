@@ -25,19 +25,19 @@ impl Kind {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod loaded {
     use super::*;
+    use crate::Device;
     use rink_core::{Accelerator, AutoregressiveModel, KvCachePrecision, MultiSequenceModel};
-    use rink_metal::Metal;
 
     pub enum Model {
-        Inkling(Box<rink_inkling::Inkling<Metal>>),
-        Bonsai(Box<rink_bonsai::Bonsai<Metal>>),
+        Inkling(Box<rink_inkling::Inkling<Device>>),
+        Bonsai(Box<rink_bonsai::Bonsai<Device>>),
     }
     impl Model {
         pub fn load(
-            device: Metal,
+            device: Device,
             directory: &Path,
             context: usize,
             kv: KvCachePrecision,
@@ -48,7 +48,7 @@ pub mod loaded {
             Ok(model)
         }
         pub fn load_for_serving(
-            device: Metal,
+            device: Device,
             directory: &Path,
             context: usize,
             kv: KvCachePrecision,
@@ -76,13 +76,13 @@ pub mod loaded {
                 }
             }
         }
-        pub fn accelerator(&self) -> &Metal {
+        pub fn accelerator(&self) -> &Device {
             match self {
                 Self::Inkling(m) => m.accelerator(),
                 Self::Bonsai(m) => m.accelerator(),
             }
         }
-        pub fn accelerator_mut(&mut self) -> &mut Metal {
+        pub fn accelerator_mut(&mut self) -> &mut Device {
             match self {
                 Self::Inkling(m) => m.accelerator_mut(),
                 Self::Bonsai(m) => m.accelerator_mut(),
@@ -127,7 +127,7 @@ pub mod loaded {
                 .recommended_memory()
                 .saturating_sub(device.allocated_memory()) as usize;
             let private = self.cache_bytes(context)? - row * context;
-            // Leave room for Metal allocation rounding, page tables, and changes
+            // Leave room for device allocation rounding, page tables, and changes
             // in shared workspace size as prompt shapes change.
             let bytes = available
                 .saturating_sub(available / 20)
@@ -288,7 +288,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn fixture_directory(architecture: &str, context: usize) -> tempfile::TempDir {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../models/{architecture}/tests/fixtures/tiny"));
@@ -310,7 +310,7 @@ mod tests {
         directory
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn fixture_model(
         architecture: &str,
         context: usize,
@@ -318,7 +318,7 @@ mod tests {
     ) -> loaded::Model {
         let directory = fixture_directory(architecture, context);
         loaded::Model::load_for_serving(
-            rink_metal::Metal::new().unwrap(),
+            crate::Device::new().unwrap(),
             directory.path(),
             context,
             precision,
@@ -327,9 +327,9 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    #[ignore = "requires Metal kernel profiling"]
+    #[ignore = "requires GPU kernel profiling"]
     fn chat_and_fragmented_server_slots_dispatch_identical_kernels() {
         use loaded::Model;
         use rink_core::{AutoregressiveModel, KvCachePrecision, MultiSequenceModel};
@@ -337,7 +337,7 @@ mod tests {
         for architecture in ["inkling", "bonsai"] {
             let directory = fixture_directory(architecture, 256);
             let mut chat = Model::load(
-                rink_metal::Metal::new().unwrap(),
+                crate::Device::new().unwrap(),
                 directory.path(),
                 256,
                 KvCachePrecision::F16,
@@ -345,7 +345,7 @@ mod tests {
             )
             .unwrap();
             let mut server = Model::load_for_serving(
-                rink_metal::Metal::new().unwrap(),
+                crate::Device::new().unwrap(),
                 directory.path(),
                 256,
                 KvCachePrecision::F16,
@@ -387,9 +387,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn bonsai_long_attention_spans_disjoint_pages_in_one_tile() {
         use rink_core::{AutoregressiveModel, MultiSequenceModel};
         let mut model = fixture_model("bonsai", 4224, rink_core::KvCachePrecision::F16);
@@ -410,9 +410,9 @@ mod tests {
         assert_eq!(model.prefill(&[1, 2, 3, 4]).unwrap(), expected);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn fragmented_pages_match_solo_logits_and_retry_without_losing_state() {
         use rink_core::KvCachePrecision::{F16, F32};
         use rink_core::{AutoregressiveModel, MultiSequenceModel, paged_kv::PagesBusy};
@@ -461,9 +461,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn interleaving_and_reusing_slots_preserves_every_logit() {
         use super::loaded::Model;
         use rink_core::{AutoregressiveModel, KvCachePrecision, MultiSequenceModel};
@@ -471,7 +471,7 @@ mod tests {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../models/{architecture}/tests/fixtures/tiny"));
             let mut model = Model::load_for_serving(
-                rink_metal::Metal::new().unwrap(),
+                crate::Device::new().unwrap(),
                 &path,
                 16,
                 KvCachePrecision::F16,

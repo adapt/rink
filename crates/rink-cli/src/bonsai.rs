@@ -1,4 +1,5 @@
 //! Bonsai's text UI uses the shared conversation session and its own chat codec.
+use crate::Device;
 use crate::{
     ToolOptions,
     agent::{ToolLoop, display_tool},
@@ -10,7 +11,6 @@ use rink_bonsai::{
     chat::{Channel, Codec, Event},
 };
 use rink_core::{Accelerator, AutoregressiveModel, KvCachePrecision};
-use rink_metal::Metal;
 use std::{
     io::{BufRead, Write},
     path::Path,
@@ -28,8 +28,8 @@ pub fn validate(kv: KvCachePrecision, batch: Option<usize>) -> Result<()> {
     );
     Ok(())
 }
-fn load(directory: &Path, context: usize, batch: Option<usize>) -> Result<Bonsai<Metal>> {
-    let device = Metal::new()?;
+fn load(directory: &Path, context: usize, batch: Option<usize>) -> Result<Bonsai<Device>> {
+    let device = Device::new()?;
     let config = rink_bonsai::Config::load(directory.join("config.json"))?;
     let cache = config.text_config.cache_bytes(context)?;
     eprintln!(
@@ -60,7 +60,7 @@ pub(crate) fn codec(directory: &Path) -> Result<Codec> {
     );
     Ok(codec)
 }
-fn prefill(model: &mut Bonsai<Metal>, tokens: &[u32]) -> Result<u32> {
+fn prefill(model: &mut Bonsai<Device>, tokens: &[u32]) -> Result<u32> {
     eprintln!("Prefilling {} tokens…", tokens.len());
     let start = Instant::now();
     let mut status = crate::progress::StatusLine::new();

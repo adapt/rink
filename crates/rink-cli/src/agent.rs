@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use rink_core::chat::{Invocation, ToolCodec};
 use rink_inkling::Image;
 use rink_tools::{ContentPart, ImageFile, Registry, ToolResult};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Write;
 use std::{
     io::{BufReader, Seek},
@@ -285,7 +285,7 @@ fn fit_result(
     Ok((parts, notice))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn registry(tools: &crate::ToolOptions, images_supported: bool) -> Result<Registry> {
     let mut registry = rink_tools::Registry::default();
     if !tools.tool.is_empty() {
@@ -317,7 +317,7 @@ pub fn registry(tools: &crate::ToolOptions, images_supported: bool) -> Result<Re
     Ok(registry)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn terminal_text(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -330,7 +330,7 @@ fn terminal_text(text: &str) -> String {
     escaped
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn display_tool(output: &mut impl Write, event: ToolEvent<'_>) -> Result<()> {
     match event {
         ToolEvent::Starting(call) => {

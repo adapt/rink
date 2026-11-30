@@ -2,6 +2,9 @@
 // per-lane dot products, softmax reductions and ordered value sums.
 template<uint Q, uint H>
 void prefill_full_attention(device float* out,device const float* q,device const uchar* keys,device const uchar* values,device const float* new_keys,device const float* new_values,device const float* rel,device const float* profiles KV_PARAMETER,constant Params& p,uint group,uint tid,uint lane,threadgroup float4* scores,threadgroup float4* maxima,threadgroup float4* totals) {
+#ifdef RINK_CUDA
+    group=cuda_cache_group(group,p.u[8]);
+#endif
     constexpr uint V=Q*H/4;
     uint parts=p.u[8],part=group%parts,head=(group/parts)%(p.u[0]/H),first=(group/(parts*(p.u[0]/H)))*Q;
     uint kh=head*H/(p.u[0]/p.u[1]),sg=tid/32,pos=p.u[3]+p.u[11]+first,start=part*128;

@@ -71,7 +71,7 @@ pub fn run(
         .to_owned();
     let codec = Arc::new(Codec::load(&directory)?);
     let mut model = Model::load_for_serving(
-        rink_metal::Metal::new()?,
+        crate::Device::new()?,
         &directory,
         context,
         KvCachePrecision::F16,

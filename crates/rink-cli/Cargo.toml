@@ -26,5 +26,8 @@ tokenizers.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 rink-metal.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rink-cuda.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

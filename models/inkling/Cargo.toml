@@ -1,4 +1,5 @@
 [package]
+build = "../cuda/build.rs"
 name = "rink-inkling"
 version.workspace = true
 edition.workspace = true
@@ -18,3 +19,6 @@ image = { version = "=0.25.6", default-features = false, features = ["png", "jpe
 
 [dev-dependencies]
 rink-metal.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rink-cuda.workspace = true

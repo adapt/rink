@@ -1,6 +1,10 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 use rink_bonsai::Bonsai;
 use rink_core::{AutoregressiveModel, greedy};
+#[cfg(target_os = "linux")]
+use rink_cuda::{Cuda as Device, CudaBuffer as DeviceBuffer};
+#[cfg(target_os = "macos")]
+use rink_metal::{Metal as Device, MetalBuffer as DeviceBuffer};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -17,11 +21,11 @@ struct Expected {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn hybrid_forward_matches_independent_mlx_and_resets_both_caches() {
     let expected: Expected =
         serde_json::from_slice(&std::fs::read(fixture().join("expected.json")).unwrap()).unwrap();
-    let mut model = Bonsai::load(rink_metal::Metal::new().unwrap(), fixture(), 512).unwrap();
+    let mut model = Bonsai::load(Device::new().unwrap(), fixture(), 512).unwrap();
     model.set_prefill_batch_limit(1).unwrap();
     let mut last = Vec::new();
     let mut first = Vec::new();
@@ -66,7 +70,7 @@ fn hybrid_forward_matches_independent_mlx_and_resets_both_caches() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn batched_prefill_matches_mlx_and_preserves_cached_continuation() {
     let expected: Expected =
         serde_json::from_slice(&std::fs::read(fixture().join("expected.json")).unwrap()).unwrap();
@@ -79,7 +83,7 @@ fn batched_prefill_matches_mlx_and_preserves_cached_continuation() {
             );
         }
     };
-    let mut model = Bonsai::load(rink_metal::Metal::new().unwrap(), fixture(), 512).unwrap();
+    let mut model = Bonsai::load(Device::new().unwrap(), fixture(), 512).unwrap();
     for (&position, want) in &expected.logits {
         let start = model.position();
         check(
@@ -87,7 +91,7 @@ fn batched_prefill_matches_mlx_and_preserves_cached_continuation() {
             want,
         );
     }
-    let mut reference = Bonsai::load(rink_metal::Metal::new().unwrap(), fixture(), 512).unwrap();
+    let mut reference = Bonsai::load(Device::new().unwrap(), fixture(), 512).unwrap();
     reference.set_prefill_batch_limit(1).unwrap();
     reference.prefill(&expected.tokens).unwrap();
     let continuation: Vec<_> = (0..10).map(|i| reference.step(i).unwrap()).collect();
@@ -112,7 +116,7 @@ fn batched_prefill_matches_mlx_and_preserves_cached_continuation() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn packed_projection_and_inverse_embedding_match_scalar_reference() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
@@ -120,7 +124,7 @@ fn packed_projection_and_inverse_embedding_match_scalar_reference() {
     fn bits(values: &[f32]) -> Vec<u16> {
         values.iter().map(|&v| f16::from_f32(v).to_bits()).collect()
     }
-    fn read(device: &mut rink_metal::Metal, b: &rink_metal::MetalBuffer) -> Vec<f32> {
+    fn read(device: &mut Device, b: &DeviceBuffer) -> Vec<f32> {
         device
             .read(b)
             .unwrap()
@@ -155,7 +159,7 @@ fn packed_projection_and_inverse_embedding_match_scalar_reference() {
         }
         out
     }
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for (rows, width, block) in [
         (1, 128, 128),
@@ -336,7 +340,7 @@ fn packed_projection_and_inverse_embedding_match_scalar_reference() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn matrix_tiles_match_scalar_products_and_guard_partial_tiles() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
@@ -344,7 +348,7 @@ fn matrix_tiles_match_scalar_products_and_guard_partial_tiles() {
     fn bits(v: &[f16]) -> Vec<u16> {
         v.iter().map(|x| x.to_bits()).collect()
     }
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for symmetric in [false, true] {
         for (batch, rows, cols) in [
@@ -463,12 +467,12 @@ fn matrix_tiles_match_scalar_products_and_guard_partial_tiles() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn device_greedy_preserves_ties_rejects_nonfinite_and_matches_cached_steps() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
     use rink_core::Accelerator;
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for n in [1usize, 31, 1024, 1025, 248320] {
         for bad in [
@@ -523,8 +527,8 @@ fn device_greedy_preserves_ties_rejects_nonfinite_and_matches_cached_steps() {
     }
     let expected: Expected =
         serde_json::from_slice(&std::fs::read(fixture().join("expected.json")).unwrap()).unwrap();
-    let mut reference = Bonsai::load(rink_metal::Metal::new().unwrap(), fixture(), 512).unwrap();
-    let mut fast = Bonsai::load(rink_metal::Metal::new().unwrap(), fixture(), 512).unwrap();
+    let mut reference = Bonsai::load(Device::new().unwrap(), fixture(), 512).unwrap();
+    let mut fast = Bonsai::load(Device::new().unwrap(), fixture(), 512).unwrap();
     assert_eq!(
         fast.prefill_greedy(&expected.tokens).unwrap(),
         greedy(&reference.prefill(&expected.tokens).unwrap()).unwrap()
@@ -544,12 +548,12 @@ fn device_greedy_preserves_ties_rejects_nonfinite_and_matches_cached_steps() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn attention_partitions_match_scalar_softmax_across_context_boundaries() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
     use rink_core::Accelerator;
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     let heads = 4usize;
     let width = 128usize;
@@ -682,12 +686,12 @@ fn attention_partitions_match_scalar_softmax_across_context_boundaries() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn recurrent_vector_updates_match_scalar_state_and_outputs() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
     use rink_core::Accelerator;
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     let (dk, dv, hk, hv) = (128usize, 5usize, 2usize, 6usize);
     let stride = 2 * hk * dk + hv * dv;
@@ -735,7 +739,7 @@ fn recurrent_vector_updates_match_scalar_state_and_outputs() {
                 expected[t * hv * dv + row] = f16::from_f64(value).to_f32();
             }
         }
-        let upload = |device: &mut rink_metal::Metal, values: &[f16]| {
+        let upload = |device: &mut Device, values: &[f16]| {
             device
                 .upload(bytemuck::cast_slice(
                     &values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -798,12 +802,12 @@ fn recurrent_vector_updates_match_scalar_state_and_outputs() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn fused_mlp_preserves_projection_rounding_and_partial_tiles() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
     use rink_core::Accelerator;
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     for (batch, rows, cols) in [
         (1usize, 65usize, 5120usize),
@@ -918,12 +922,12 @@ fn fused_mlp_preserves_projection_rounding_and_partial_tiles() {
 }
 
 #[test]
-#[ignore = "requires a Metal GPU"]
+#[ignore = "requires a GPU"]
 fn symmetric_matrix_handles_fp16_scale_boundaries() {
     use half::f16;
     use rink_bonsai::kernels::{Kernels, Params};
     use rink_core::Accelerator;
-    let mut device = rink_metal::Metal::new().unwrap();
+    let mut device = Device::new().unwrap();
     let kernels = Kernels::compile(&mut device).unwrap();
     let scales: Vec<u16> = [0u16, 0x8000, 1, 0x8001, 0x400, 0x8400, 0x77ff, 0xf7ff]
         .into_iter()

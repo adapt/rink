@@ -85,6 +85,9 @@ kernel void packed_mv(device const uint *w [[buffer(0)]], device const half *s [
 kernel void packed_mv_symmetric(device const uint*w [[buffer(0)]],device const half*s [[buffer(1)]],
  device const half*b [[buffer(2)]],device const half*x [[buffer(3)]],device half*y [[buffer(4)]],
  constant Params&p [[buffer(15)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+ bonsai_tensor_mv<false>(w,s,nullptr,nullptr,x,y,p.u[0],p.u[1]);
+#else
  uint row=(gid/32)*2,width=p.u[0];float sums[2]={0,0};
  for(uint word=lane;word<width/16;word+=32){float4 inputs[4];float input_sum=0;
   for(uint j=0;j<4;j++){float4 v=float4(*((device const half4*)(x+word*16+4*j)));input_sum+=(v.x+v.y)+(v.z+v.w);inputs[j]=v*float4(1.f,0.25f,0.0625f,0.015625f);}
@@ -93,12 +96,16 @@ kernel void packed_mv_symmetric(device const uint*w [[buffer(0)]],device const h
    sums[r]+=(dot-input_sum)*float(s[idx/8]);}
  }
  for(uint r=0;r<2;r++){float sum=simd_sum(sums[r]);if(lane==0 && row+r<p.u[1])y[row+r]=half(sum);}
+#endif
 }
 
 // The same dot-product order as packed_mv_symmetric, shared across gate/up.
 kernel void mlp_mv(device const uint*wg [[buffer(0)]],device const half*sg [[buffer(1)]],device const half*bg [[buffer(2)]],
  device const uint*wu [[buffer(3)]],device const half*su [[buffer(4)]],device const half*bu [[buffer(5)]],device const half*x [[buffer(6)]],device half*y [[buffer(7)]],
  constant Params&p [[buffer(15)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+ bonsai_tensor_mv<true>(wg,sg,wu,su,x,y,p.u[0],p.u[1]);
+#else
  uint row=(gid/32)*2,width=p.u[0];float g[2]={0,0},u[2]={0,0};
  for(uint word=lane;word<width/16;word+=32) {
   float4 inputs[4];float input_sum=0;
@@ -113,6 +120,7 @@ kernel void mlp_mv(device const uint*wg [[buffer(0)]],device const half*sg [[buf
   float gate=float(half(simd_sum(g[r]))),up=float(half(simd_sum(u[r])));
   if(lane==0 && row+r<p.u[1])y[row+r]=half((gate/(1.f+exp(-gate)))*up);
  }
+#endif
 }
 
 kernel void dense_mv(device const half *w [[buffer(0)]], device const half *x [[buffer(1)]],
@@ -177,7 +185,12 @@ kernel void cache_write(device const half *k [[buffer(0)]],device const half *v 
 // Parallel score reduction and value accumulation within each bounded KV tile.
 kernel void attention_part(device const half *q [[buffer(0)]],device const half *k [[buffer(1)]],
     device const half *v [[buffer(2)]],device float *partials [[buffer(3)]] KV_TABLE(4),constant Params &p [[buffer(15)]],
-    uint item [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    uint grid_item [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    uint item=cuda_cache_group(grid_item,p.u[0]);
+#else
+    uint item=grid_item;
+#endif
     threadgroup float scores[256],reduction[8],denominators[8];
     uint parts=p.u[0],head=(item/parts)%p.u[2],part=item%parts,d=p.u[1];
     uint query=item/(parts*p.u[2]),token=p.u[5]+query,size=p.u[7];

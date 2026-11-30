@@ -17,7 +17,7 @@ pub const SOURCE: KernelSource<'static> = KernelSource {
         "\n",
         include_str!("prefill_matmul.metal")
     )),
-    cuda: None,
+    cuda: rink_core::cuda_source!("kernels.cu"),
     subgroup_size: Some(32),
 };
 
@@ -38,7 +38,7 @@ pub const PAGED_SOURCE: KernelSource<'static> = KernelSource {
         "\n",
         include_str!("prefill_attention.metal")
     )),
-    cuda: None,
+    cuda: rink_core::cuda_source!("paged.cu"),
     subgroup_size: Some(32),
 };
 
@@ -148,6 +148,10 @@ impl<A: Accelerator> Kernels<A> {
             "argmax_partial",
             "argmax_finish",
         ] {
+            entries.insert(name, device.compile(&SOURCE, name)?);
+        }
+        if device.kind() == rink_core::AcceleratorKind::Cuda {
+            let name = "matvec_bf16_cooperative";
             entries.insert(name, device.compile(&SOURCE, name)?);
         }
         if let Ok(kernel) = device.compile(&TENSOR_SOURCE, "matmul_prefill_tensor") {

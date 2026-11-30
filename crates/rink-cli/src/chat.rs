@@ -56,7 +56,7 @@ pub fn run(
         config.eos_token_id == eos_token,
         "tokenizer EOS does not match the model configuration"
     );
-    let device = rink_metal::Metal::new()?;
+    let device = crate::Device::new()?;
     eprintln!("Loading Inkling 2 Mini on {}…", device.name());
     let mut model =
         rink_inkling::Inkling::load_with_kv_cache(device, &directory, context, kv_cache)?;

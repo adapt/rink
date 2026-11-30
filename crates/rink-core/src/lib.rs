@@ -29,6 +29,44 @@ pub struct KernelSource<'a> {
     pub subgroup_size: Option<usize>,
 }
 
+/// Include the model's generated CUDA source on supported targets.
+#[macro_export]
+macro_rules! cuda_source {
+    ($name:literal) => {{
+        #[cfg(target_os = "linux")]
+        {
+            Some(include_str!(concat!(env!("OUT_DIR"), "/", $name)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }};
+}
+
+/// Counters are always available; CPU/GPU timing is opt-in to avoid clock reads in normal use.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeviceStats {
+    pub allocations: u64,
+    pub allocated_bytes: u64,
+    /// High-water mark of device allocations, sampled after each buffer allocation.
+    pub peak_allocated_bytes: u64,
+    pub dispatches: u64,
+    pub encoders: u64,
+    pub command_buffers: u64,
+    pub readback_bytes: u64,
+    pub allocation_seconds: f64,
+    pub encoding_seconds: f64,
+    pub gpu_seconds: f64,
+    pub wait_seconds: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelStats {
+    pub dispatches: u64,
+    pub gpu_seconds: f64,
+}
+
 pub enum Argument<'a, B> {
     Buffer(&'a B),
     /// Leave an unused argument slot untouched.

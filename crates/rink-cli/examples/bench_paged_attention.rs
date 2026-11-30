@@ -1,13 +1,16 @@
 //! Compare direct addressing with two chats owning alternating pages, through 256K history.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::ensure;
     use rink_core::{Accelerator, Argument, paged_kv::PAGE_TOKENS};
-    use rink_metal::Metal;
+    #[cfg(target_os = "linux")]
+    use rink_cuda::Cuda as Device;
+    #[cfg(target_os = "macos")]
+    use rink_metal::Metal as Device;
 
     const CONTEXT: usize = 262_144;
     const HEADS: usize = 24;
-    let mut device = Metal::new()?;
+    let mut device = Device::new()?;
     device.set_profiling(true);
     for (model, kv_heads, dim, source, paged_source) in [
         (
@@ -167,7 +170,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {
-    eprintln!("This benchmark requires Metal.");
+    eprintln!("This benchmark requires Metal or CUDA.");
 }

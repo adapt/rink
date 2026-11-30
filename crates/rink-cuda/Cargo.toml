@@ -1,0 +1,12 @@
+[package]
+name = "rink-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rink-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cudarc = { version = "=0.17.8", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }

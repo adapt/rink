@@ -8,11 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 // Two 8-byte timestamps per dispatch, within Apple's 32 KiB sample-buffer limit.
 const MAX_DISPATCHES: usize = 2048;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MetalKernelStats {
-    pub dispatches: u64,
-    pub gpu_seconds: f64,
-}
+pub use rink_core::KernelStats as MetalKernelStats;
 
 pub(super) struct KernelProfile {
     samples: metal::CounterSampleBuffer,

@@ -150,17 +150,20 @@ fn rejects_unsupported_vision_configurations() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod gpu {
     use super::*;
     use rink_core::{Accelerator, AutoregressiveModel};
+    #[cfg(target_os = "linux")]
+    use rink_cuda::Cuda as Device;
     use rink_inkling::{
         Config, Inkling, KvCachePrecision, PrefillProgress,
         checkpoint::Checkpoint,
         kernels::{Kernels, Params},
         vision::VisionEncoder,
     };
-    use rink_metal::Metal;
+    #[cfg(target_os = "macos")]
+    use rink_metal::Metal as Device;
 
     fn close(a: &[f32], b: &[f32], tolerance: f32) {
         assert_eq!(a.len(), b.len());
@@ -178,11 +181,11 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn complete_encoder_matches_cpu_reference() {
         let config = Config::load(fixture().join("config.json")).unwrap();
         let checkpoint = Checkpoint::open(fixture()).unwrap();
-        let mut d = Metal::new().unwrap();
+        let mut d = Device::new().unwrap();
         let kernels = Kernels::compile(&mut d).unwrap();
         let encoder =
             VisionEncoder::load(&mut d, &checkpoint, config.vision_config.as_ref().unwrap())
@@ -209,7 +212,7 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn mixed_prefill_crosses_chunks_preserves_history_and_resets() {
         for precision in [KvCachePrecision::F16, KvCachePrecision::F32] {
             let reference: TextReference = serde_json::from_slice(
@@ -218,7 +221,7 @@ mod gpu {
             .unwrap();
             let image = Image::open(fixture().join("input.png")).unwrap();
             let mut model =
-                Inkling::load_with_kv_cache(Metal::new().unwrap(), fixture(), 128, precision)
+                Inkling::load_with_kv_cache(Device::new().unwrap(), fixture(), 128, precision)
                     .unwrap();
             // Rejected placeholders and budgets leave the model usable.
             for bad in [
@@ -262,7 +265,7 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn larger_image_batches_preserve_placeholder_boundaries_and_history() {
         let temporary =
             std::env::temp_dir().join(format!("rink-image-batches-{}", std::process::id()));
@@ -288,7 +291,7 @@ mod gpu {
         };
         for precision in [KvCachePrecision::F16, KvCachePrecision::F32] {
             let mut model =
-                Inkling::load_with_kv_cache(Metal::new().unwrap(), &temporary, 16384, precision)
+                Inkling::load_with_kv_cache(Device::new().unwrap(), &temporary, 16384, precision)
                     .unwrap();
             let mut expected = None;
             for limit in [32, 64, 128, 256, 512, 1024, 2048, 4096] {
@@ -315,10 +318,10 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn progress_preserves_results_and_gpu_work() {
         use PrefillProgress::*;
-        let work = |model: &Inkling<Metal>| {
+        let work = |model: &Inkling<Device>| {
             let s = model.accelerator().stats();
             (
                 s.dispatches,
@@ -334,7 +337,7 @@ mod gpu {
             .unwrap();
             let image = Image::open(fixture().join("input.png")).unwrap();
             let mut model =
-                Inkling::load_with_kv_cache(Metal::new().unwrap(), fixture(), 128, precision)
+                Inkling::load_with_kv_cache(Device::new().unwrap(), fixture(), 128, precision)
                     .unwrap();
             let mut events = Vec::new();
             // Rejected input must not report started or completed work.
@@ -463,9 +466,9 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn shared_image_attention_preserves_large_tiles_and_guards() {
-        let mut d = Metal::new().unwrap();
+        let mut d = Device::new().unwrap();
         let kernels = Kernels::compile(&mut d).unwrap();
         for n in [257usize, 1025, 2047, 2048, 2049, 4097] {
             for heads in [1usize, 3] {
@@ -517,9 +520,9 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn noncausal_attention_matches_f64_for_tail_tiles_and_all_head_widths() {
-        let mut d = Metal::new().unwrap();
+        let mut d = Device::new().unwrap();
         let kernels = Kernels::compile(&mut d).unwrap();
         for n in [1usize, 5, 17, 33, 64, 65, 127, 128, 129] {
             for dim in [8usize, 16, 64, 128] {
@@ -623,13 +626,13 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires a Metal GPU"]
+    #[ignore = "requires a GPU"]
     fn gelu_matches_f64_error_function_including_tails() {
         // macOS libm supplies the independent double precision oracle.
         unsafe extern "C" {
             fn erf(x: f64) -> f64;
         }
-        let mut d = Metal::new().unwrap();
+        let mut d = Device::new().unwrap();
         let kernels = Kernels::compile(&mut d).unwrap();
         let x: Vec<f32> = (0..100_001).map(|i| -10. + i as f32 / 5000.).collect();
         let out = d.upload(bytemuck::cast_slice(&x)).unwrap();

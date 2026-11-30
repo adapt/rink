@@ -1,19 +1,20 @@
 # rink
 
-rink runs models locally on Apple silicon. It started with
+rink runs models locally on Apple silicon and NVIDIA GPUs. It started with
 [Inkling 2 Mini](https://thinkingmachines.ai/news/inkling-2-mini/).
-Each model has its own Rust crate, configuration, and Metal kernels.
+Each model has its own Rust crate, configuration, and accelerator kernels.
 
 | Model | Input | Tools |
 | --- | --- | --- |
 | Inkling 2 Mini | Text and images | Bash and file reading |
 | [Bonsai 2.5 27B](https://prismml.com/news/bonsai-2-5-27b) | Text | Bash and file reading |
 
-Both models use Metal. CUDA support is planned.
+Both models use the same forward pass and paged KV cache on Metal and CUDA.
 
 ## Requirements
 
-- macOS on Apple silicon.
+- macOS on Apple silicon, or Linux with an NVIDIA GPU of compute capability 8.0 or newer.
+- On Linux, install a C++ compiler and Python 3 for the build, and the NVIDIA driver and CUDA 12 NVRTC library for execution. The GPU selects the native instruction set when the model loads.
 - A Rust toolchain with support for edition 2024.
 - The Hugging Face CLI (`hf`) to download the model files.
 - About 20 GB of disk space for the model files.
@@ -27,7 +28,7 @@ Download the original Inkling model files:
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini \
-  --revision 6e7c8248f75265bdd4fbab5273304243b5d8c2cb \
+  --revision 1fb4134b9a74f9681054f4ef82e4bf1f458a2337 \
   --local-dir checkpoints/inkling-2-mini \
   --include config.json tokenizer.json model.safetensors.index.json model-00001-of-00001.safetensors
 ```
@@ -60,7 +61,7 @@ directly. Python and MLX are not needed to run it. See the
 
 ## Serve concurrent chats
 
-Select one checkpoint when starting the server on a Metal Mac.
+Select one checkpoint when starting the server. The same command runs on Metal and CUDA.
 
 ```sh
 cargo run --release -- serve --model checkpoints/bonsai-2.5-27b
@@ -92,8 +93,9 @@ Its output allowance counts toward its logical limit. Two chats can use
 interleaved pages in the same buffers. Local attention and recurrent state
 stay private to each chat.
 
-The server sizes the pool from Metal's recommended working set after loading the
-weights and warming the inference workspace. The startup line reports its size.
+After loading the weights and warming the inference workspace, the server sizes
+the pool from available VRAM on CUDA or the recommended working set on Metal.
+The startup line reports its size.
 Set `--kv-pool-tokens` to choose a size in tokens, rounded up to a whole page.
 When pages get scarce, the scheduler lets a chat finish and release its pages
 before granting growth that would leave every chat waiting. A request whose

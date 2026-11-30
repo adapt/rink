@@ -1,12 +1,12 @@
+use crate::Device;
 use crate::models::loaded::Model;
 use anyhow::Result;
 use rink_core::KvCachePrecision;
 use rink_core::{AutoregressiveModel, greedy};
-use rink_metal::Metal;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
 
-fn phase(seconds: f64, tokens: usize, device: &Metal) -> Value {
+fn phase(seconds: f64, tokens: usize, device: &Device) -> Value {
     let s = device.stats();
     let kernels = device.kernel_stats().map(|stats| {
         stats
@@ -108,7 +108,7 @@ pub fn run(options: Options) -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("tokenizing benchmark: {e}"))?;
     anyhow::ensure!(!encoded.is_empty(), "benchmark prompt encoded to no tokens");
-    let mut device = Metal::new()?;
+    let mut device = Device::new()?;
     device.set_profiling(true);
     device.set_kernel_profiling(profile_kernels)?;
     if profile_kernels {

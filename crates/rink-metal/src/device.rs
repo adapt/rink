@@ -5,22 +5,7 @@ use objc::{msg_send, sel, sel_impl};
 use rink_core::{Accelerator, AcceleratorKind, Argument, Buffer, KernelSource, Result, ensure};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-/// Counters are always available; CPU/GPU timing is opt-in to avoid clock reads in normal use.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MetalStats {
-    pub allocations: u64,
-    pub allocated_bytes: u64,
-    /// High-water mark of device allocations, sampled after each buffer allocation.
-    pub peak_allocated_bytes: u64,
-    pub dispatches: u64,
-    pub encoders: u64,
-    pub command_buffers: u64,
-    pub readback_bytes: u64,
-    pub allocation_seconds: f64,
-    pub encoding_seconds: f64,
-    pub gpu_seconds: f64,
-    pub wait_seconds: f64,
-}
+pub use rink_core::DeviceStats as MetalStats;
 
 #[derive(Clone)]
 pub struct MetalBuffer {

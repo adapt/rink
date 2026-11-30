@@ -1,31 +1,35 @@
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use rink_core::KvCachePrecision;
+#[cfg(target_os = "linux")]
+use rink_cuda::Cuda as Device;
 #[cfg(target_os = "macos")]
+use rink_metal::Metal as Device;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bonsai;
 mod models;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
 use std::path::PathBuf;
 
 const CHAT_CONTEXT: usize = 262_144;
 const CHAT_REPLY_TOKENS: usize = 16_384;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod agent;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bench;
 #[cfg(test)]
 #[path = "../../../models/bonsai/tests/support/chat.rs"]
 mod bonsai_chat_fixture;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod chat;
 #[cfg(test)]
 #[path = "../../../models/inkling/tests/support/chat.rs"]
 mod chat_fixture;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod progress;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod session;
 
 #[derive(clap::Args)]
@@ -134,7 +138,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve concurrent OpenAI-compatible text chats from one Metal checkpoint.
+    /// Serve concurrent OpenAI-compatible text chats from one GPU-resident checkpoint.
     Serve {
         #[arg(long, default_value = "checkpoints/inkling-2-mini")]
         model: PathBuf,
@@ -143,7 +147,7 @@ enum Command {
         /// Maximum token count for one chat, including its reply.
         #[arg(long, default_value_t = CHAT_CONTEXT)]
         context: usize,
-        /// Maximum concurrent chats. Requests also need room in Metal's working set.
+        /// Maximum concurrent chats. Requests also need room in GPU memory.
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..))]
         max_active: u16,
         /// Number of additional requests that can wait for a slot.
@@ -156,7 +160,7 @@ enum Command {
         #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
         prefill_chunk: u16,
     },
-    /// Benchmark fixed prompt/decode lengths; emit JSON with Metal counters and timings.
+    /// Benchmark fixed prompt/decode lengths; emit JSON with GPU counters and timings.
     Bench {
         #[arg(long, default_value = "checkpoints/inkling-2-mini")]
         model: PathBuf,
@@ -189,7 +193,7 @@ enum Command {
         #[arg(long)]
         model: PathBuf,
     },
-    /// Chat interactively on Metal, keeping the model and conversation in memory.
+    /// Chat interactively on the GPU, keeping the model and conversation in memory.
     Chat {
         #[arg(long, default_value = "checkpoints/inkling-2-mini")]
         model: PathBuf,
@@ -214,7 +218,7 @@ enum Command {
         #[command(flatten)]
         tools: ToolOptions,
     },
-    /// Generate text on Metal from a local, original Hugging Face checkpoint.
+    /// Generate text on the GPU from a local, original Hugging Face checkpoint.
     Generate {
         #[arg(long)]
         model: PathBuf,
@@ -253,7 +257,7 @@ fn validate_prefill_batch(batch: Option<usize>) -> Result<()> {
 
 /// Keep normal generation and interactive chat on the same message codec.
 /// Only --raw accepts protocol markers supplied in the prompt itself.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn generation_tokens(
     tokenizer: &tokenizers::Tokenizer,
     prompt: &str,
@@ -332,7 +336,7 @@ fn main() -> Result<()> {
                 context >= 2,
                 "--context must leave room for a prompt and reply"
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 serve::run(
                     &model,
@@ -344,7 +348,7 @@ fn main() -> Result<()> {
                     kv_pool_tokens,
                 )
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let _ = (
                     model,
@@ -354,7 +358,7 @@ fn main() -> Result<()> {
                     prefill_chunk,
                     kv_pool_tokens,
                 );
-                anyhow::bail!("serving requires macOS with Metal")
+                anyhow::bail!("serving requires macOS with Metal or Linux with CUDA")
             }
         }
         Command::Bench {
@@ -383,7 +387,7 @@ fn main() -> Result<()> {
                             && n.checked_add(decode_tokens).is_some_and(|n| n <= context)),
                 "prompt plus decode tokens must fit --context"
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 bench::run(bench::Options {
                     directory: model,
@@ -398,7 +402,7 @@ fn main() -> Result<()> {
                     prefill_batch,
                 })
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let _ = (
                     model,
@@ -408,7 +412,7 @@ fn main() -> Result<()> {
                     prefill_window,
                     prefill_batch,
                 );
-                anyhow::bail!("benchmark requires macOS with Metal")
+                anyhow::bail!("benchmark requires macOS with Metal or Linux with CUDA")
             }
         }
         Command::Inspect { model } => {
@@ -505,7 +509,7 @@ fn main() -> Result<()> {
                 effort.is_finite() && (0.0..=0.99).contains(&effort),
                 "--effort must be in 0..=0.99"
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 if models::Kind::detect(&model)? == models::Kind::Bonsai {
                     bonsai::validate(kv_cache, prefill_batch)?;
@@ -530,16 +534,16 @@ fn main() -> Result<()> {
                     tools,
                 )
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let _ = (model, show_thinking, kv_cache, prefill_batch, tools);
-                anyhow::bail!("chat requires macOS with Metal; CUDA is not implemented yet")
+                anyhow::bail!("chat requires macOS with Metal or Linux with CUDA")
             }
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[allow(clippy::too_many_arguments)]
 fn generate(
     _: PathBuf,
@@ -552,10 +556,10 @@ fn generate(
     _: KvCachePrecision,
     _: Option<usize>,
 ) -> Result<()> {
-    anyhow::bail!("this build supports generation on macOS with Metal; CUDA is not implemented yet")
+    anyhow::bail!("generation requires macOS with Metal or Linux with CUDA")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn generate(
     directory: PathBuf,
@@ -607,7 +611,7 @@ fn generate(
         "prompt ({} tokens) and generation require {total} cache positions, exceeding --context {context}",
         tokens.len()
     );
-    let device = rink_metal::Metal::new()?;
+    let device = crate::Device::new()?;
     eprintln!(
         "Loading on {} (recommended GPU working set {:.1} GiB)",
         device.name(),
