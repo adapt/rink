@@ -84,6 +84,9 @@ pub fn run(
     model.prefill_greedy(&vec![0; warmup])?;
     model.release_slot(0);
     let pool_tokens = model.enable_kv_pool(context, slots, kv_pool_tokens)?;
+    // Materialize the final slabs before listening using the normal admission path.
+    model.reserve_slot(0, 1)?;
+    model.release_slot(0);
     let (send, jobs) = mpsc::channel(slots + queued);
     let app = Arc::new(App {
         name: name.clone(),

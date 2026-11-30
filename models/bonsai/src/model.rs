@@ -290,7 +290,6 @@ impl<A: Accelerator> Bonsai<A> {
         batch: usize,
     ) -> Result<Self> {
         let mut model = Self::load_for_serving(device, directory, capacity, batch)?;
-        model.enable_paging(capacity.div_ceil(PAGE_TOKENS), 1)?;
         model.reserve_slot(0, capacity)?;
         Ok(model)
     }
@@ -517,21 +516,19 @@ impl<A: Accelerator> Bonsai<A> {
             .collect();
         Layout::new(widths, rink_core::KvCachePrecision::F16)
     }
-    pub fn enable_paging(&mut self, pages: usize, slots: usize) -> Result<()> {
+    /// Configure the full-attention pool while no sequence owns pages.
+    pub fn set_kv_pool(&mut self, pages: Option<usize>) -> Result<()> {
         ensure!(
-            self.page_pool.is_none() && self.sequences.iter().all(|s| s.capacity == 0),
-            "enable paging on an idle model"
+            self.sequences.iter().all(|s| s.capacity == 0),
+            "KV pool still has live sequences"
         );
         let layout = self.kv_layout();
-        if layout.bytes_per_token() == 0 {
-            return Ok(());
-        }
-        let mut pool = PagePool::new(&layout, pages)?;
-        if slots > 1 {
-            self.kernels.enable_paging(&mut self.device)?;
-            pool.preallocate(&mut self.device)?;
-        }
-        self.page_pool = Some(pool);
+        self.page_pool = match pages {
+            Some(count) if layout.bytes_per_token() > 0 => {
+                Some(PagePool::new(&mut self.device, &layout, count)?)
+            }
+            _ => None,
+        };
         Ok(())
     }
     pub fn paged_capacity(&self) -> Option<usize> {
@@ -598,7 +595,7 @@ impl<A: Accelerator> Bonsai<A> {
         if let Some(pool) = &mut self.page_pool {
             pool.grow(&mut self.device, self.active, sequence.position + batch)?;
         }
-        let table = self.page_pool.as_ref().and_then(|p| p.table(self.active));
+        let table = self.page_pool.as_ref().map(|p| p.table(self.active));
         sequence.failed = true;
         if batch > 1 {
             self.device
@@ -670,6 +667,7 @@ impl<A: Accelerator> Bonsai<A> {
                     qnorm,
                     knorm,
                 } => {
+                    let table = table.expect("full attention has a page table");
                     let LayerCache::Full { keys, values } = cache else {
                         unreachable!()
                     };
@@ -1006,7 +1004,7 @@ impl<A: Accelerator> Runner<'_, A> {
     #[allow(clippy::too_many_arguments)]
     fn run_kv(
         &mut self,
-        table: Option<&A::Buffer>,
+        table: &A::Buffer,
         name: &str,
         buffers: &[&A::Buffer],
         ints: &[usize],
@@ -1014,9 +1012,6 @@ impl<A: Accelerator> Runner<'_, A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
-        let Some(table) = table else {
-            return self.run(name, buffers, ints, floats, threads, group);
-        };
         // SAFETY: private forward graph, validated weight shapes/configuration and
         // scratch/cache extents. Each kernel's write/read prefix is described above.
         unsafe {
@@ -1239,28 +1234,19 @@ impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
                 && self.sequences.get(slot).is_none_or(|s| s.capacity == 0),
             "sequence slot is occupied or out of range"
         );
-        if self.page_pool.is_some() && self.sequences.iter().any(|s| s.capacity > 0) {
-            self.kernels.enable_paging(&mut self.device)?;
+        if self.page_pool.is_none() {
+            self.set_kv_pool(Some(requested.div_ceil(PAGE_TOKENS)))?;
         }
         let t = &self.config.text_config;
         let mut caches = Vec::with_capacity(t.num_hidden_layers);
         for i in 0..t.num_hidden_layers {
             caches.push(if t.is_full(i) {
-                let bytes = requested * t.num_key_value_heads * t.head_dim * 2;
-                // SAFETY: attention reads only the prefix written by this sequence.
-                let shared = match &mut self.page_pool {
-                    Some(pool) => unsafe { pool.layer(&mut self.device, i)? },
-                    None => None,
-                };
-                let (keys, values) = match shared {
-                    Some(pair) => pair,
-                    None => unsafe {
-                        (
-                            self.device.allocate_uninitialized(bytes)?,
-                            self.device.allocate_uninitialized(bytes)?,
-                        )
-                    },
-                };
+                let pool = self
+                    .page_pool
+                    .as_mut()
+                    .expect("full attention has a KV pool");
+                // SAFETY: attention reads only the published prefix of this sequence.
+                let (keys, values) = unsafe { pool.layer(&mut self.device, i)? };
                 LayerCache::Full { keys, values }
             } else {
                 let qkv = t.linear_keys() * 2 + t.linear_values();

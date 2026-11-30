@@ -43,7 +43,9 @@ pub mod loaded {
             kv: KvCachePrecision,
             batch: Option<usize>,
         ) -> Result<Self> {
-            Self::open(device, directory, context, kv, batch, false)
+            let mut model = Self::load_for_serving(device, directory, context, kv, batch)?;
+            model.reserve_slot(0, context)?;
+            Ok(model)
         }
         pub fn load_for_serving(
             device: Metal,
@@ -52,24 +54,10 @@ pub mod loaded {
             kv: KvCachePrecision,
             batch: Option<usize>,
         ) -> Result<Self> {
-            Self::open(device, directory, context, kv, batch, true)
-        }
-        fn open(
-            device: Metal,
-            directory: &Path,
-            context: usize,
-            kv: KvCachePrecision,
-            batch: Option<usize>,
-            serving: bool,
-        ) -> Result<Self> {
             match Kind::detect(directory)? {
                 Kind::Inkling => {
-                    let load = if serving {
-                        rink_inkling::Inkling::load_for_serving
-                    } else {
-                        rink_inkling::Inkling::load_with_kv_cache
-                    };
-                    let mut m = load(device, directory, context, kv)?;
+                    let mut m =
+                        rink_inkling::Inkling::load_for_serving(device, directory, context, kv)?;
                     if let Some(n) = batch {
                         m.set_prefill_batch_limit(n)?;
                     }
@@ -77,17 +65,14 @@ pub mod loaded {
                 }
                 Kind::Bonsai => {
                     crate::bonsai::validate(kv, batch)?;
-                    let load = if serving {
-                        rink_bonsai::Bonsai::load_for_serving
-                    } else {
-                        rink_bonsai::Bonsai::load_with_prefill_batch
-                    };
-                    Ok(Self::Bonsai(Box::new(load(
-                        device,
-                        directory,
-                        context,
-                        batch.unwrap_or(rink_bonsai::DEFAULT_PREFILL_BATCH),
-                    )?)))
+                    Ok(Self::Bonsai(Box::new(
+                        rink_bonsai::Bonsai::load_for_serving(
+                            device,
+                            directory,
+                            context,
+                            batch.unwrap_or(rink_bonsai::DEFAULT_PREFILL_BATCH),
+                        )?,
+                    )))
                 }
             }
         }
@@ -118,6 +103,12 @@ pub mod loaded {
                 Self::Bonsai(m) => m.config().text_config.cache_bytes(tokens),
             }
         }
+        fn set_kv_pool(&mut self, pages: Option<usize>) -> Result<()> {
+            match self {
+                Self::Inkling(m) => m.set_kv_pool(pages),
+                Self::Bonsai(m) => m.set_kv_pool(pages),
+            }
+        }
         pub fn enable_kv_pool(
             &mut self,
             context: usize,
@@ -125,6 +116,7 @@ pub mod loaded {
             requested: Option<usize>,
         ) -> Result<usize> {
             use rink_core::paged_kv::PAGE_TOKENS;
+            self.set_kv_pool(None)?;
             let layout = self.kv_layout();
             let row = layout.bytes_per_token();
             if row == 0 {
@@ -157,10 +149,7 @@ pub mod loaded {
                 pages > 0,
                 "insufficient memory for a KV pool and {slots} active chats"
             );
-            match self {
-                Self::Inkling(m) => m.enable_paging(pages, slots)?,
-                Self::Bonsai(m) => m.enable_paging(pages, slots)?,
-            }
+            self.set_kv_pool(Some(pages))?;
             Ok(pages * PAGE_TOKENS)
         }
         pub fn prefill_batch_limit(&self) -> usize {
@@ -300,11 +289,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn fixture_model(
-        architecture: &str,
-        context: usize,
-        precision: rink_core::KvCachePrecision,
-    ) -> loaded::Model {
+    fn fixture_directory(architecture: &str, context: usize) -> tempfile::TempDir {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../models/{architecture}/tests/fixtures/tiny"));
         let directory = tempfile::tempdir().unwrap();
@@ -322,6 +307,16 @@ mod tests {
             directory.path().join("model.safetensors"),
         )
         .unwrap();
+        directory
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fixture_model(
+        architecture: &str,
+        context: usize,
+        precision: rink_core::KvCachePrecision,
+    ) -> loaded::Model {
+        let directory = fixture_directory(architecture, context);
         loaded::Model::load_for_serving(
             rink_metal::Metal::new().unwrap(),
             directory.path(),
@@ -330,6 +325,66 @@ mod tests {
             Some(32),
         )
         .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Metal kernel profiling"]
+    fn chat_and_fragmented_server_slots_dispatch_identical_kernels() {
+        use loaded::Model;
+        use rink_core::{AutoregressiveModel, KvCachePrecision, MultiSequenceModel};
+        use std::collections::BTreeMap;
+        for architecture in ["inkling", "bonsai"] {
+            let directory = fixture_directory(architecture, 256);
+            let mut chat = Model::load(
+                rink_metal::Metal::new().unwrap(),
+                directory.path(),
+                256,
+                KvCachePrecision::F16,
+                Some(32),
+            )
+            .unwrap();
+            let mut server = Model::load_for_serving(
+                rink_metal::Metal::new().unwrap(),
+                directory.path(),
+                256,
+                KvCachePrecision::F16,
+                Some(32),
+            )
+            .unwrap();
+            server.enable_kv_pool(256, 2, None).unwrap();
+            server.reserve_slot(0, 256).unwrap();
+            let prefix: Vec<_> = (0..128).map(|n| 1 + n % 12).collect();
+            chat.prefill_prefix(&prefix).unwrap();
+            server.prefill_prefix(&prefix).unwrap();
+            server.reserve_slot(1, 128).unwrap();
+            server.select_slot(1).unwrap();
+            server.prefill_prefix(&[9, 8]).unwrap();
+            server.select_slot(0).unwrap();
+            // The next prompt grows chat onto physical page 1 and the server slot onto page 2.
+            let profile = |model: &mut Model| {
+                let device = model.accelerator_mut();
+                device.set_profiling(true);
+                device.set_kernel_profiling(true).unwrap();
+                device.reset_stats();
+                let prompt = model.prefill(&[1, 2, 3, 4]).unwrap();
+                let decode = model.step(5).unwrap();
+                let dispatches: BTreeMap<_, _> = model
+                    .accelerator()
+                    .kernel_stats()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, stats)| (name.clone(), stats.dispatches))
+                    .collect();
+                (prompt, decode, dispatches)
+            };
+            let solo = profile(&mut chat);
+            assert!(
+                solo.2
+                    .contains_key(&format!("{architecture}-paged-kv::cache_write"))
+            );
+            assert_eq!(solo, profile(&mut server));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -358,7 +413,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires a Metal GPU"]
-    fn fragmented_pages_match_contiguous_logits_and_retry_without_losing_state() {
+    fn fragmented_pages_match_solo_logits_and_retry_without_losing_state() {
         use rink_core::KvCachePrecision::{F16, F32};
         use rink_core::{AutoregressiveModel, MultiSequenceModel, paged_kv::PagesBusy};
         for (architecture, precision) in [("inkling", F16), ("inkling", F32), ("bonsai", F16)] {

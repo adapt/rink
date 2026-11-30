@@ -1907,11 +1907,12 @@ fn large_context_shares_attention_workspace_and_reuses_it_after_reset() {
         measurements.push((loaded, scratch));
     }
     let full_visits = c.schedule().iter().filter(|v| !c.is_local(v.layer)).count();
-    // Growing the context changes only the full-attention caches, at two bytes
-    // per key/value element. Looped visits still have independent history.
+    // Each visit owns its history. All visits share one u32 page ID per page.
+    let table_growth = (262144 - 128) / rink_core::paged_kv::PAGE_TOKENS * size_of::<u32>();
     assert_eq!(
         measurements[1].0 - measurements[0].0,
-        (full_visits * (262144 - 128) * c.num_key_value_heads * c.head_dim * 2 * 2) as u64
+        (full_visits * (262144 - 128) * c.num_key_value_heads * c.head_dim * 2 * 2 + table_growth)
+            as u64
     );
     let largest_workspace = 32 * c.num_attention_heads * (262144 / 128) * (c.head_dim + 2) * 4;
     assert!(

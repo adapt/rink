@@ -14,7 +14,8 @@ pub const SOURCE: KernelSource<'static> = KernelSource {
     subgroup_size: Some(32),
 };
 
-const PAGED_SOURCE: KernelSource<'static> = KernelSource {
+/// Full-attention kernels used by every model entry point.
+pub const PAGED_SOURCE: KernelSource<'static> = KernelSource {
     name: "bonsai-paged-kv",
     metal: Some(concat!(
         "#define RINK_PAGED_KV 1\n",
@@ -45,15 +46,6 @@ pub struct Kernels<A: Accelerator> {
     entries: BTreeMap<&'static str, A::Kernel>,
 }
 impl<A: Accelerator> Kernels<A> {
-    pub(crate) fn enable_paging(&mut self, device: &mut A) -> Result<()> {
-        for name in ["cache_write", "attention_part"] {
-            if !self.paged.contains_key(name) {
-                self.paged
-                    .insert(name, device.compile(&PAGED_SOURCE, name)?);
-            }
-        }
-        Ok(())
-    }
     pub fn compile(device: &mut A) -> Result<Self> {
         let mut entries = BTreeMap::new();
         for name in [
@@ -92,10 +84,11 @@ impl<A: Accelerator> Kernels<A> {
         ] {
             entries.insert(name, device.compile(&SOURCE, name)?);
         }
-        Ok(Self {
-            entries,
-            paged: Default::default(),
-        })
+        let mut paged = BTreeMap::new();
+        for name in ["cache_write", "attention_part"] {
+            paged.insert(name, device.compile(&PAGED_SOURCE, name)?);
+        }
+        Ok(Self { entries, paged })
     }
     /// # Safety
     /// Dimensions, buffers, and dispatch geometry must satisfy the shader ABI.

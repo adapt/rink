@@ -40,7 +40,7 @@ impl std::fmt::Display for PagesBusy {
 impl std::error::Error for PagesBusy {}
 
 struct Table<B> {
-    // Identity-mapped sequences can use the original contiguous kernels.
+    // A private table is needed only when a grant differs from the shared map.
     gpu: Option<B>,
     pages: Vec<u32>,
     limit: usize,
@@ -53,13 +53,18 @@ struct Layer<B> {
 
 pub struct PagePool<B> {
     layers: Vec<Layer<B>>,
+    identity: B,
     free: Vec<u32>,
     total: usize,
     tables: Vec<Option<Table<B>>>,
 }
 
 impl<B: Buffer> PagePool<B> {
-    pub fn new(layout: &Layout, pages: usize) -> Result<Self> {
+    pub fn new<A: Accelerator<Buffer = B>>(
+        device: &mut A,
+        layout: &Layout,
+        pages: usize,
+    ) -> Result<Self> {
         ensure!(
             pages > 0 && pages <= u32::MAX as usize / PAGE_TOKENS,
             "invalid KV page count"
@@ -79,23 +84,16 @@ impl<B: Buffer> PagePool<B> {
             .collect();
         Ok(Self {
             layers,
+            identity: device.upload(
+                &(0..pages as u32)
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?,
             free: (0..pages as u32).rev().collect(),
             total: pages,
             tables: Vec::new(),
         })
     }
-    /// Back a multi-chat pool before admission. A standalone model creates the
-    /// same buffers in its ordinary per-layer allocation order.
-    pub fn preallocate<A: Accelerator<Buffer = B>>(&mut self, device: &mut A) -> Result<()> {
-        for layer in 0..self.layers.len() {
-            // SAFETY: retain the allocations without reading any rows.
-            unsafe {
-                self.layer(device, layer)?;
-            }
-        }
-        Ok(())
-    }
-
     /// # Safety
     /// Both slabs contain uninitialized and other sequences' rows. Callers must
     /// write only owned pages and read only rows initialized by that sequence.
@@ -103,9 +101,10 @@ impl<B: Buffer> PagePool<B> {
         &mut self,
         device: &mut A,
         index: usize,
-    ) -> Result<Option<(B, B)>> {
+    ) -> Result<(B, B)> {
         let layer = &mut self.layers[index];
-        if layer.bytes != 0 && layer.buffers.is_none() {
+        ensure!(layer.bytes > 0, "local layer has no full-attention slab");
+        if layer.buffers.is_none() {
             // SAFETY: callers may only read previously written logical rows.
             layer.buffers = unsafe {
                 Some((
@@ -114,14 +113,15 @@ impl<B: Buffer> PagePool<B> {
                 ))
             };
         }
-        Ok(layer.buffers.clone())
+        Ok(layer.buffers.as_ref().unwrap().clone())
     }
-    pub fn table(&self, slot: usize) -> Option<&B> {
+    pub fn table(&self, slot: usize) -> &B {
         self.tables[slot]
             .as_ref()
             .expect("resident slot")
             .gpu
             .as_ref()
+            .unwrap_or(&self.identity)
     }
     pub fn capacity(&self) -> usize {
         self.total * PAGE_TOKENS
@@ -217,7 +217,7 @@ impl<B: Buffer> PagePool<B> {
             }
             self.free.extend(table.pages.drain(..).rev());
             if self.free.len() == self.total && self.tables.len() > 1 {
-                // Restore the identity fast path after the last fragmented chat.
+                // The next owner can reuse the shared identity table.
                 self.free.clear();
                 self.free.extend((0..self.total as u32).rev());
             }

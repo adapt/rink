@@ -162,7 +162,6 @@ impl<A: Accelerator> Inkling<A> {
         kv_cache: KvCachePrecision,
     ) -> Result<Self> {
         let mut model = Self::load_for_serving(device, directory, capacity, kv_cache)?;
-        model.enable_paging(capacity.div_ceil(PAGE_TOKENS), 1)?;
         model.reserve_slot(0, capacity)?;
         Ok(model)
     }
@@ -259,21 +258,19 @@ impl<A: Accelerator> Inkling<A> {
             .collect();
         Layout::new(widths, self.kv_cache)
     }
-    pub fn enable_paging(&mut self, pages: usize, slots: usize) -> Result<()> {
+    /// Configure the full-attention pool while no sequence owns pages.
+    pub fn set_kv_pool(&mut self, pages: Option<usize>) -> Result<()> {
         ensure!(
-            self.page_pool.is_none() && self.sequences.iter().all(|s| s.capacity == 0),
-            "enable paging on an idle model"
+            self.sequences.iter().all(|s| s.capacity == 0),
+            "KV pool still has live sequences"
         );
         let layout = self.kv_layout();
-        if layout.bytes_per_token() == 0 {
-            return Ok(());
-        }
-        let mut pool = PagePool::new(&layout, pages)?;
-        if slots > 1 {
-            self.kernels.enable_paging(&mut self.device)?;
-            pool.preallocate(&mut self.device)?;
-        }
-        self.page_pool = Some(pool);
+        self.page_pool = match pages {
+            Some(count) if layout.bytes_per_token() > 0 => {
+                Some(PagePool::new(&mut self.device, &layout, count)?)
+            }
+            _ => None,
+        };
         Ok(())
     }
     pub fn paged_capacity(&self) -> Option<usize> {
@@ -872,12 +869,15 @@ impl<A: Accelerator> Inkling<A> {
             c.rel_l2_clip_threshold,
             !local,
         )?;
-        let table = self
-            .page_pool
-            .as_ref()
-            .filter(|_| !local)
-            .and_then(|p| p.table(self.active))
-            .cloned();
+        // Only sliding-window layers address a private ring. Every full-attention
+        // layer binds its sequence's page table for prefill and decode.
+        let table = (!local).then(|| {
+            self.page_pool
+                .as_ref()
+                .expect("full attention has a KV pool")
+                .table(self.active)
+                .clone()
+        });
         let cache = &self.sequences[self.active].caches[visit.cache];
         let (keys, values, capacity) = (cache.keys.clone(), cache.values.clone(), cache.capacity);
         let n = (self.position() + self.batch).min(capacity);
@@ -1691,8 +1691,8 @@ impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
                 && self.sequences.get(slot).is_none_or(|s| s.capacity == 0),
             "sequence slot is occupied or out of range"
         );
-        if self.page_pool.is_some() && self.sequences.iter().any(|s| s.capacity > 0) {
-            self.kernels.enable_paging(&mut self.device)?;
+        if self.page_pool.is_none() {
+            self.set_kv_pool(Some(requested.div_ceil(PAGE_TOKENS)))?;
         }
         let c = self.text.clone();
         let mut caches = Vec::new();
@@ -1708,23 +1708,23 @@ impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
             for n in [kv, kv, c.hidden_size, c.hidden_size] {
                 conv.push(self.alloc_state(n * c.sconv_kernel_size)?);
             }
-            let bytes = (capacity * kv)
-                .checked_mul(self.kv_cache.bytes())
-                .context("KV cache size overflow")?;
-            // SAFETY: attention reads only previous positions committed by
-            // cache_write; current positions come from the fresh K/V tensors.
-            let shared = match &mut self.page_pool {
-                Some(pool) => unsafe { pool.layer(&mut self.device, visit.cache)? },
-                None => None,
-            };
-            let (keys, values) = match shared {
-                Some(pair) => pair,
-                None => unsafe {
+            // SAFETY: local rings and owned full-attention pages are written before use.
+            let (keys, values) = if c.is_local(visit.layer) {
+                let bytes = (capacity * kv)
+                    .checked_mul(self.kv_cache.bytes())
+                    .context("KV cache size overflow")?;
+                unsafe {
                     (
                         self.device.allocate_uninitialized(bytes)?,
                         self.device.allocate_uninitialized(bytes)?,
                     )
-                },
+                }
+            } else {
+                let pool = self
+                    .page_pool
+                    .as_mut()
+                    .expect("full attention has a KV pool");
+                unsafe { pool.layer(&mut self.device, visit.cache)? }
             };
             caches.push(Cache {
                 keys,

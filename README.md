@@ -124,9 +124,9 @@ Enter one message per line. Replies appear as the model generates them.
 Chat uses a 262,144-token context, a 16,384-token reply limit, and effort `0.9` by default.
 The reply limit includes reasoning tokens. The context limit covers the full conversation.
 Chat, generate, and bench use the same paged KV cache on both models. A single
-conversation draws consecutive pages from a pool sized for its configured
-context, so attention uses direct GPU addresses without a page-table lookup.
-`/reset` returns its pages for reuse. The default KV precision is FP16.
+conversation draws pages from a pool sized for its configured context. Every
+full-attention read and write uses the same page-table kernels, including when
+all its pages happen to be consecutive. `/reset` returns its pages for reuse. The default KV precision is FP16.
 Inkling prefill uses batches of up to 1,024 tokens. This targets about 30 GiB of Metal
 memory at 256K context. Use `--prefill-batch 128` to reduce memory use. See the
 [performance measurements](benchmarks/prefill-30g.md).
