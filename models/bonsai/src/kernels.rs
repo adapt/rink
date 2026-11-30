@@ -88,6 +88,11 @@ impl<A: Accelerator> Kernels<A> {
         for name in ["cache_write", "attention_part"] {
             paged.insert(name, device.compile(&PAGED_SOURCE, name)?);
         }
+        if device.kind() == rink_core::AcceleratorKind::Cuda {
+            let name = "attention_part_gqa";
+            entries.insert(name, device.compile(&SOURCE, name)?);
+            paged.insert(name, device.compile(&PAGED_SOURCE, name)?);
+        }
         Ok(Self { entries, paged })
     }
     /// # Safety

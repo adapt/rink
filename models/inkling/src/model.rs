@@ -457,6 +457,23 @@ impl<A: Accelerator> Inkling<A> {
         // Keep the original scalar/packed boundary: their reduction orders differ.
         // Scheduling changes must not switch a scalar projection to packed dots.
         let vectorized = cols % 4 == 0 && rows >= 128;
+        if self.device.kind() == rink_core::AcceleratorKind::Cuda
+            && self.batch >= 64
+            && rows >= 1024
+            && w.dtype == 1
+            && cols % 32 == 0
+            && offset % 4 == 0
+        {
+            self.run(
+                "matmul_cuda_bf16",
+                &[&y, &w.buffer, x],
+                &[rows, cols, w.dtype, self.batch, offset],
+                &[],
+                rows.div_ceil(64) * self.batch.div_ceil(32) * 128,
+                128,
+            )?;
+            return Ok(y);
+        }
         if self.batch > 1 {
             // Four-wide staging preserves each 8x8 accumulator's original
             // operation order, including short and partially filled tiles.
@@ -945,7 +962,14 @@ impl<A: Accelerator> Inkling<A> {
             && n == capacity
         {
             ("attention_partition_local_queries4_heads3", 256, 4, kh)
-        } else if local && d == 128 && qh == 3 * kh && self.batch >= 4 {
+        } else if d == 128
+            && qh == 3 * kh
+            && ((local && self.batch >= 4)
+                || (!local
+                    && self.device.kind() == rink_core::AcceleratorKind::Cuda
+                    && self.batch < 4
+                    && parts >= 32))
+        {
             ("attention_partition_heads3", 256, 1, kh)
         } else if !local && d == 128 && qh == 3 * kh && self.batch >= 4 && parts >= 8 {
             ("attention_partition_queries4_heads3", 256, 4, kh)
@@ -1042,13 +1066,28 @@ impl<A: Accelerator> Inkling<A> {
                 && top == 8
                 && cols == if down { 1152 } else { 2304 }
                 && format < 2;
+            let cuda_short = self.device.kind() == rink_core::AcceleratorKind::Cuda
+                && groups.tile_size == 8
+                && format == 0
+                && cols % 32 == 0
+                && cols >= 512
+                && rows >= 1024;
+            let row_tile = if cuda_short {
+                128
+            } else if groups.tile_size == 64 {
+                64
+            } else {
+                32
+            };
             let threads = if !native && groups.tile_size >= 32 {
                 256
             } else {
                 128
             };
             self.run(
-                if native {
+                if cuda_short {
+                    "expert_cuda_nvfp4"
+                } else if native {
                     match (format, down) {
                         (0, false) => "expert_prefill_nvfp4_up",
                         (0, true) => "expert_prefill_nvfp4_down",
@@ -1076,9 +1115,7 @@ impl<A: Accelerator> Inkling<A> {
                 ],
                 &[rows, cols, top, format, usize::from(down), self.batch],
                 &caps,
-                rows.div_ceil(if groups.tile_size == 64 { 64 } else { 32 })
-                    * groups.max_tiles
-                    * threads,
+                rows.div_ceil(row_tile) * groups.max_tiles * threads,
                 threads,
             )?;
         } else {
@@ -1326,6 +1363,9 @@ impl<A: Accelerator> Inkling<A> {
     ) -> Result<A::Buffer> {
         self.scratch.reset();
         self.batch = tokens.len();
+        if self.batch == 1 {
+            self.device.begin_decode(self.active)?;
+        }
         let c = self.text.clone();
         let embed = self.weights["embed.weight"].clone();
         let hidden = self.alloc(c.hidden_size * self.batch)?;

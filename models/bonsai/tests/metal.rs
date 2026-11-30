@@ -14,6 +14,50 @@ use std::{
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny")
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn cuda_packs_ternary_tiles_without_changing_any_coefficient() -> rink_core::Result<()> {
+    use rink_bonsai::kernels::{Params, SOURCE};
+    use rink_core::{Accelerator, Argument};
+    let (rows, cols) = (24, 384);
+    let raw: Vec<u32> = (0..rows * cols / 16)
+        .map(|i| {
+            (i as u32)
+                .wrapping_mul(0x9e3779b9)
+                .rotate_left((i % 32) as u32)
+        })
+        .collect();
+    let mut device = Device::new()?;
+    let kernel = device.compile(&SOURCE, "pack_ternary_tiles")?;
+    let input = device.upload(bytemuck::cast_slice(&raw))?;
+    let output = device.allocate(raw.len() * 4)?;
+    let params = Params::new(&[cols, rows], &[]);
+    let mut args = [const { Argument::Skip }; 16];
+    args[0] = Argument::Buffer(&input);
+    args[1] = Argument::Buffer(&output);
+    args[15] = Argument::Bytes(bytemuck::bytes_of(&params));
+    // SAFETY: the buffers hold complete 8-row by 128-column tiles.
+    unsafe {
+        device.dispatch(&kernel, &args, raw.len() / 2, 128)?;
+    }
+    let packed = device.read(&output)?;
+    for row in 0..rows {
+        for col in 0..cols {
+            let tile = (row / 8) * (cols / 128) + col / 128;
+            let lane = (row % 8) * 4 + (col % 8) / 2;
+            let word = (tile * 32 + lane) * 2 + (col % 16) / 8;
+            let word = u32::from_le_bytes(packed[4 * word..4 * word + 4].try_into()?);
+            let shift = 4 * ((col % 128) / 16) + 2 * (col % 2);
+            assert_eq!(
+                word >> shift & 3,
+                raw[(row * cols + col) / 16] >> (2 * (col % 16)) & 3
+            );
+        }
+    }
+    Ok(())
+}
 #[derive(Deserialize)]
 struct Expected {
     tokens: Vec<u32>,

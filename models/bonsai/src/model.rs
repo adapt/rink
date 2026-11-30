@@ -8,7 +8,8 @@ use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 use rink_core::paged_kv::{Layout, PAGE_TOKENS, PagePool};
 use rink_core::{
-    Accelerator, AutoregressiveModel, Buffer, MultiSequenceModel, checkpoint::Checkpoint,
+    Accelerator, AcceleratorKind, Argument, AutoregressiveModel, Buffer, MultiSequenceModel,
+    checkpoint::Checkpoint,
 };
 use safetensors::{Dtype, tensor::TensorView};
 use std::{collections::BTreeMap, path::Path};
@@ -21,6 +22,7 @@ struct Packed<B> {
     block: usize,
     rotation_id: usize,
     symmetric: bool,
+    tiled_weights: bool,
     rows: usize,
     cols: usize,
 }
@@ -318,6 +320,9 @@ impl<A: Accelerator> Bonsai<A> {
         let mut packed = BTreeMap::new();
         let mut rotations: BTreeMap<(usize, Vec<u16>), (usize, A::Buffer)> = BTreeMap::new();
         let shapes = config.projections();
+        let pack_tiles = (device.kind() == AcceleratorKind::Cuda)
+            .then(|| device.compile(&crate::kernels::SOURCE, "pack_ternary_tiles"))
+            .transpose()?;
         for m in &config.modules {
             let (rows, cols) = shapes[&m.path];
             ensure!(
@@ -335,7 +340,23 @@ impl<A: Accelerator> Bonsai<A> {
                 &tensor(&cp, &format!("{}.scales", m.path), &[rows, cols / 128])?,
                 &tensor(&cp, &format!("{}.biases", m.path), &[rows, cols / 128])?,
             );
-            let weight = device.upload(w.data())?;
+            let mut weight = device.upload(w.data())?;
+            let tiled_weights = pack_tiles.is_some()
+                && symmetric
+                && rows % 8 == 0
+                && m.path != "model.embed_tokens";
+            if let Some(kernel) = pack_tiles.as_ref().filter(|_| tiled_weights) {
+                let params = Params::new(&[cols, rows], &[]);
+                let mut args = [const { Argument::Skip }; 16];
+                // SAFETY: each thread fills one complete 64-bit word pair.
+                // The validated shape contains only whole 8 x 128 tiles.
+                let tiled = unsafe { device.allocate_uninitialized(w.data().len())? };
+                args[0] = Argument::Buffer(&weight);
+                args[1] = Argument::Buffer(&tiled);
+                args[15] = Argument::Bytes(bytemuck::bytes_of(&params));
+                unsafe { device.dispatch(kernel, &args, w.data().len() / 8, 128)? };
+                weight = tiled;
+            }
             let scales = upload_half(
                 &mut device,
                 &cp,
@@ -380,6 +401,7 @@ impl<A: Accelerator> Bonsai<A> {
                     block: m.block,
                     rotation_id,
                     symmetric,
+                    tiled_weights,
                     rows,
                     cols,
                 },
@@ -600,6 +622,8 @@ impl<A: Accelerator> Bonsai<A> {
         if batch > 1 {
             self.device
                 .write(&self.scratch.ids, 0, bytemuck::cast_slice(tokens))?;
+        } else {
+            self.device.begin_decode(self.active)?;
         }
         let t = &self.config.text_config;
         let s = &self.scratch;
@@ -730,9 +754,18 @@ impl<A: Accelerator> Bonsai<A> {
                     for query in (0..batch).step_by(query_limit) {
                         let count = (batch - query).min(query_limit);
                         let parts = (sequence.position + query + count).div_ceil(partition);
+                        let grouped = r.device.kind() == AcceleratorKind::Cuda
+                            && partition == 256
+                            && t.head_dim == 256
+                            && t.num_attention_heads == 6 * t.num_key_value_heads;
+                        let (kernel, heads, threads) = if grouped {
+                            ("attention_part_gqa", t.num_key_value_heads, 256)
+                        } else {
+                            ("attention_part", t.num_attention_heads, 128)
+                        };
                         r.run_kv(
                             table,
-                            "attention_part",
+                            kernel,
                             &[&s.q, keys, values, &s.partials],
                             &[
                                 parts,
@@ -745,8 +778,8 @@ impl<A: Accelerator> Bonsai<A> {
                                 partition,
                             ],
                             &[(t.head_dim as f32).sqrt().recip()],
-                            count * parts * t.num_attention_heads * 128,
-                            128,
+                            count * parts * heads * threads,
+                            threads,
                         )?;
                         r.run(
                             "attention_finish",
@@ -1109,7 +1142,12 @@ impl<A: Accelerator> Runner<'_, A> {
                     },
                     out,
                 ],
-                &[gate.cols, gate.rows, self.batch],
+                &[
+                    gate.cols,
+                    gate.rows,
+                    self.batch,
+                    usize::from(gate.tiled_weights),
+                ],
                 &[],
                 if self.batch == 1 {
                     gate.rows.div_ceil(2) * 32
@@ -1155,7 +1193,7 @@ impl<A: Accelerator> Runner<'_, A> {
                 }
             },
             &[&m.weight, &m.scales, &m.biases, input, out],
-            &[m.cols, m.rows, self.batch],
+            &[m.cols, m.rows, self.batch, usize::from(m.tiled_weights)],
             &[],
             if self.batch == 1 {
                 m.rows.div_ceil(if m.symmetric { 2 } else { 1 }) * 32

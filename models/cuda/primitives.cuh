@@ -158,6 +158,21 @@ DEV void simdgroup_multiply_accumulate(simdgroup_float8x8& dst,const simdgroup_h
     dst.c[0]=x; dst.c[1]=y;
 }
 DEV uint tf32(float x) { uint u; asm("cvt.rna.tf32.f32 %0,%1;" : "=r"(u) : "f"(x)); return u; }
+// The two eight-row halves of an Ampere tile can share the same weight
+// fragment. Compute the main input product and its rounding correction in
+// one instruction, keeping independent FP32 accumulators.
+DEV void split_tf32_tile(float (&main)[2],float (&low)[2],uint hi0,uint lo0,uint hi1,uint lo1,uint b0,uint b1) {
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0f00000000,0f00000000,0f00000000,0f00000000};"
+        : "=f"(main[0]),"=f"(main[1]),"=f"(low[0]),"=f"(low[1])
+        : "r"(hi0),"r"(lo0),"r"(hi1),"r"(lo1),"r"(b0),"r"(b1));
+}
+DEV void split_input_product(float (&main)[2],float (&low)[2],
+                             float x0,float x1,uint b0,uint b1) {
+    uint hi0=tf32(x0),hi1=tf32(x1);
+    uint lo0=tf32(x0-__uint_as_float(hi0)),lo1=tf32(x1-__uint_as_float(hi1));
+    split_tf32_tile(main,low,hi0,lo0,hi1,lo1,b0,b1);
+}
 DEV void mma_tf32(float& x,float& y,uint a0,uint a1,uint b0,uint b1) {
     float unused0,unused1;
     asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
@@ -166,14 +181,12 @@ DEV void mma_tf32(float& x,float& y,uint a0,uint a1,uint b0,uint b1) {
 }
 DEV void simdgroup_multiply_accumulate(simdgroup_float8x8& dst,const simdgroup_float8x8& a,
                                        const simdgroup_float8x8& b,const simdgroup_float8x8& c) {
-    uint a0=tf32(a.a[0]),a1=tf32(a.a[1]),b0=tf32(b.b[0]),b1=tf32(b.b[1]);
-    // Retain the low parts of FP32 inputs for the model's FP32 projections.
-    float x=0,y=0;
-    mma_tf32(x,y,tf32(a.a[0]-__uint_as_float(a0)),tf32(a.a[1]-__uint_as_float(a1)),b0,b1);
-    mma_tf32(x,y,a0,a1,tf32(b.b[0]-__uint_as_float(b0)),tf32(b.b[1]-__uint_as_float(b1)));
-    float main0=0,main1=0;
-    mma_tf32(main0,main1,a0,a1,b0,b1);
+    uint b0=tf32(b.b[0]),b1=tf32(b.b[1]);
+    float main[2],low[2];
+    split_input_product(main,low,a.a[0],a.a[1],b0,b1);
+    mma_tf32(low[0],low[1],tf32(a.a[0]),tf32(a.a[1]),
+             tf32(b.b[0]-__uint_as_float(b0)),tf32(b.b[1]-__uint_as_float(b1)));
     // Tensor cores truncate partial sums. Accumulate completed K tiles in
     // FP32 with round-to-nearest, including the input residual products.
-    dst.c[0]=c.c[0]+(main0+x); dst.c[1]=c.c[1]+(main1+y);
+    dst.c[0]=c.c[0]+(main[0]+low[0]); dst.c[1]=c.c[1]+(main[1]+low[1]);
 }

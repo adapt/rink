@@ -676,7 +676,12 @@ kernel void attention_partition_queries4(device float* out [[buffer(0)]], device
 // value and relative-position profile load across those heads. This also works
 // with the sliding ring cache: all three heads have the same query position.
 // 128-wide heads, q_heads == 3 * kv_heads, 256 threads per group.
-kernel void attention_partition_heads3(device float* out [[buffer(0)]], device const float* q [[buffer(1)]], device const uchar* keys [[buffer(2)]], device const uchar* values [[buffer(3)]], device const float* new_keys [[buffer(4)]], device const float* new_values [[buffer(5)]], device const float* rel [[buffer(6)]], device const float* profiles [[buffer(7)]], constant Params& p [[buffer(15)]], uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void attention_partition_heads3(device float* out [[buffer(0)]], device const float* q [[buffer(1)]], device const uchar* keys [[buffer(2)]], device const uchar* values [[buffer(3)]], device const float* new_keys [[buffer(4)]], device const float* new_values [[buffer(5)]], device const float* rel [[buffer(6)]], device const float* profiles [[buffer(7)]] KV_TABLE(8), constant Params& p [[buffer(15)]], uint grid_item [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    uint group=cuda_cache_group(grid_item,p.u[8]);
+#else
+    uint group=grid_item;
+#endif
     threadgroup float3 scores[128],maxima[4],totals[4];
     uint parts=p.u[8],part=group%parts,kh=(group/parts)%p.u[1],token=group/(parts*p.u[1]),sg=tid/32;
     uint query=(token+p.u[11])*p.u[0]+kh*3,pos=p.u[3]+token+p.u[11],n=min(pos+1,p.u[4]),start=part*128;
@@ -685,10 +690,10 @@ kernel void attention_partition_heads3(device float* out [[buffer(0)]], device c
         for(uint u=0;u<3;u++){if(tid==0){out[dest+u*parts*130]=-INFINITY;out[dest+u*parts*130+1]=0;}if(tid<128)out[dest+u*parts*130+2+tid]=0;}
         return;
     }
-    uint first=pos+1-n+start,first_slot=first%p.u[4],length=min(128u,n-start);
+    uint first=pos+1-n+start,first_slot=KV_FIRST(first,p.u[4]),length=min(128u,n-start);
     for(uint j=sg;j<128;j+=8){float3 score=-INFINITY;
         if(j<length){uint kp=first+j,dist=pos-kp;bool fresh=kp>=p.u[3];
-            uint offset=((fresh?kp-p.u[3]:partition_cache_slot(first_slot,j,p.u[4]))*p.u[1]+kh)*128;
+            uint offset=((fresh?kp-p.u[3]:KV_SLOT(first_slot,j,p.u[4]))*p.u[1]+kh)*128;
             float3 dot=0;
             for(uint i=lane;i<128;i+=32){float key=kv_read(keys,new_keys,offset+i,fresh,p.u[10]);
                 dot+=float3(q[query*128+i],q[(query+1)*128+i],q[(query+2)*128+i])*key;}
@@ -710,13 +715,13 @@ kernel void attention_partition_heads3(device float* out [[buffer(0)]], device c
         for(uint u=0;u<3;u++){out[dest+u*parts*130]=mx[u];out[dest+u*parts*130+1]=den[u];}}
     if(tid<128){float3 sum=0;uint j=0;
         for(;j+3<length;j+=4){
-            uint kp0=first+j+0;bool f0=kp0>=p.u[3];uint o0=((f0?kp0-p.u[3]:partition_cache_slot(first_slot,j+0,p.u[4]))*p.u[1]+kh)*128+tid;float v0=kv_read(values,new_values,o0,f0,p.u[10]);
-            uint kp1=first+j+1;bool f1=kp1>=p.u[3];uint o1=((f1?kp1-p.u[3]:partition_cache_slot(first_slot,j+1,p.u[4]))*p.u[1]+kh)*128+tid;float v1=kv_read(values,new_values,o1,f1,p.u[10]);
-            uint kp2=first+j+2;bool f2=kp2>=p.u[3];uint o2=((f2?kp2-p.u[3]:partition_cache_slot(first_slot,j+2,p.u[4]))*p.u[1]+kh)*128+tid;float v2=kv_read(values,new_values,o2,f2,p.u[10]);
-            uint kp3=first+j+3;bool f3=kp3>=p.u[3];uint o3=((f3?kp3-p.u[3]:partition_cache_slot(first_slot,j+3,p.u[4]))*p.u[1]+kh)*128+tid;float v3=kv_read(values,new_values,o3,f3,p.u[10]);
+            uint kp0=first+j+0;bool f0=kp0>=p.u[3];uint o0=((f0?kp0-p.u[3]:KV_SLOT(first_slot,j+0,p.u[4]))*p.u[1]+kh)*128+tid;float v0=kv_read(values,new_values,o0,f0,p.u[10]);
+            uint kp1=first+j+1;bool f1=kp1>=p.u[3];uint o1=((f1?kp1-p.u[3]:KV_SLOT(first_slot,j+1,p.u[4]))*p.u[1]+kh)*128+tid;float v1=kv_read(values,new_values,o1,f1,p.u[10]);
+            uint kp2=first+j+2;bool f2=kp2>=p.u[3];uint o2=((f2?kp2-p.u[3]:KV_SLOT(first_slot,j+2,p.u[4]))*p.u[1]+kh)*128+tid;float v2=kv_read(values,new_values,o2,f2,p.u[10]);
+            uint kp3=first+j+3;bool f3=kp3>=p.u[3];uint o3=((f3?kp3-p.u[3]:KV_SLOT(first_slot,j+3,p.u[4]))*p.u[1]+kh)*128+tid;float v3=kv_read(values,new_values,o3,f3,p.u[10]);
             sum+=scores[j+0]*v0;sum+=scores[j+1]*v1;sum+=scores[j+2]*v2;sum+=scores[j+3]*v3;
         }
-        for(;j<length;j++){uint kp=first+j;bool fresh=kp>=p.u[3];uint offset=((fresh?kp-p.u[3]:partition_cache_slot(first_slot,j,p.u[4]))*p.u[1]+kh)*128+tid;
+        for(;j<length;j++){uint kp=first+j;bool fresh=kp>=p.u[3];uint offset=((fresh?kp-p.u[3]:KV_SLOT(first_slot,j,p.u[4]))*p.u[1]+kh)*128+tid;
             sum+=scores[j]*kv_read(values,new_values,offset,fresh,p.u[10]);}
         for(uint u=0;u<3;u++)out[dest+u*parts*130+2+tid]=sum[u];
     }
@@ -930,19 +935,35 @@ kernel void matvec_scalar_bf16_4608(device float* y [[buffer(0)]], device const 
 }
 
 kernel void matvec_bf16_2304(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]], constant Params& p [[buffer(15)]], uint t [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    cuda_bf16_mv<2304>(y,(device const ushort*)w,x+p.u[4],p.u[0]);
+#else
     uint row=t/32,cols=2304u;if(row>=p.u[0])return;float sum=0;
     for(uint c=lane*4;c<cols;c+=128){float4 v=*((device const float4*)(x+p.u[4]+c));sum+=dot(weight4(w,row*cols+c,1u),v);}
     sum=simd_sum(sum);if(lane==0)y[row]=sum;
+#endif
 }
 
 kernel void matvec_bf16_3072(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]], constant Params& p [[buffer(15)]], uint t [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    cuda_bf16_mv<3072>(y,(device const ushort*)w,x+p.u[4],p.u[0]);
+#else
     uint row=t/32,cols=3072u;if(row>=p.u[0])return;float sum=0;
     for(uint c=lane*4;c<cols;c+=128){float4 v=*((device const float4*)(x+p.u[4]+c));sum+=dot(weight4(w,row*cols+c,1u),v);}
     sum=simd_sum(sum);if(lane==0)y[row]=sum;
+#endif
 }
 
 #ifdef RINK_CUDA
 kernel void matvec_bf16_cooperative(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]], constant Params& p [[buffer(15)]]) {
     cuda_bf16_row(y,w,x+p.u[4],p.u[1],p.u[0]);
+}
+
+kernel void matmul_cuda_bf16(device float* y [[buffer(0)]],device const ushort* w [[buffer(1)]],device const float* x [[buffer(2)]],constant Params& p [[buffer(15)]]) {
+    cuda_bf16_mm(y,w,x+p.u[4],p.u[0],p.u[1],p.u[3]);
+}
+
+kernel void expert_cuda_nvfp4(device float* y [[buffer(0)]],device const uchar* w [[buffer(1)]],device const uchar* scales [[buffer(2)]],device const float* factors [[buffer(3)]],device const float* x [[buffer(4)]],device const uint* groups [[buffer(5)]],device const uint* tiles [[buffer(6)]],device const float* table [[buffer(7)]],constant Params& p [[buffer(15)]]) {
+    cuda_expert_mm128(y,w,scales,x,groups,tiles,table,p);
 }
 #endif

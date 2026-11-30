@@ -5,7 +5,13 @@
 template<uint M,bool Symmetric>
 void bonsai_matrix(device const uint *w,device const half *scales,device const half *biases,
     device const half *x,device half *out,uint cols,uint rows,uint batch,
-    uint group,uint tid,threadgroup float *scratch) {
+    uint group,uint tid,threadgroup float *scratch,bool tiled) {
+#ifdef RINK_CUDA
+    if constexpr(Symmetric) {
+        bonsai_tensor_mm<M,false>(w,scales,nullptr,nullptr,x,out,cols,rows,batch,tiled);
+        return;
+    }
+#endif
     constexpr uint N=64,K=32,S=40;
     uint tiles=(rows+N-1)/N,row=(group%tiles)*N,token=(group/tiles)*M,sg=tid/32;
     threadgroup half *a=(threadgroup half*)scratch,*b=a+M*S;
@@ -62,7 +68,7 @@ kernel void NAME(device const uint *w [[buffer(0)]],device const half *s [[buffe
     device const half *b [[buffer(2)]],device const half *x [[buffer(3)]],device half *out [[buffer(4)]], \
     constant Params &p [[buffer(15)]],uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) { \
     threadgroup float scratch[(M+64)*40/2]; \
-    bonsai_matrix<M,SYMMETRIC>(w,s,b,x,out,p.u[0],p.u[1],p.u[2],group,tid,scratch); \
+    bonsai_matrix<M,SYMMETRIC>(w,s,b,x,out,p.u[0],p.u[1],p.u[2],group,tid,scratch,p.u[3]!=0); \
 }
 BONSAI_PACKED_MM(packed_mm32,32,false)
 BONSAI_PACKED_MM(packed_mm64,64,false)
@@ -111,6 +117,10 @@ template<uint M>
 void bonsai_mlp(device const uint *wg,device const half *sg,
     device const uint *wu,device const half *su,device const half *x,device half *out,
     constant Params &p,uint group,uint tid,threadgroup float *storage) {
+#ifdef RINK_CUDA
+    bonsai_tensor_mm<M,true>(wg,sg,wu,su,x,out,p.u[0],p.u[1],p.u[2],p.u[3]!=0);
+    return;
+#endif
     constexpr uint N=32,K=32,S=40,RM=M/16,RN=N/16;
     uint cols=p.u[0],rows=p.u[1],batch=p.u[2],tiles=(rows+N-1)/N;
     uint row=(group%tiles)*N,token=(group/tiles)*M,simd=tid/32;

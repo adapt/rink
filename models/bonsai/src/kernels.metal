@@ -86,7 +86,7 @@ kernel void packed_mv_symmetric(device const uint*w [[buffer(0)]],device const h
  device const half*b [[buffer(2)]],device const half*x [[buffer(3)]],device half*y [[buffer(4)]],
  constant Params&p [[buffer(15)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
 #ifdef RINK_CUDA
- bonsai_tensor_mv<false>(w,s,nullptr,nullptr,x,y,p.u[0],p.u[1]);
+ bonsai_tensor_mv<false>(w,s,nullptr,nullptr,x,y,p.u[0],p.u[1],p.u[3]!=0);
 #else
  uint row=(gid/32)*2,width=p.u[0];float sums[2]={0,0};
  for(uint word=lane;word<width/16;word+=32){float4 inputs[4];float input_sum=0;
@@ -104,7 +104,7 @@ kernel void mlp_mv(device const uint*wg [[buffer(0)]],device const half*sg [[buf
  device const uint*wu [[buffer(3)]],device const half*su [[buffer(4)]],device const half*bu [[buffer(5)]],device const half*x [[buffer(6)]],device half*y [[buffer(7)]],
  constant Params&p [[buffer(15)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
 #ifdef RINK_CUDA
- bonsai_tensor_mv<true>(wg,sg,wu,su,x,y,p.u[0],p.u[1]);
+ bonsai_tensor_mv<true>(wg,sg,wu,su,x,y,p.u[0],p.u[1],p.u[3]!=0);
 #else
  uint row=(gid/32)*2,width=p.u[0];float g[2]={0,0},u[2]={0,0};
  for(uint word=lane;word<width/16;word+=32) {
@@ -358,3 +358,28 @@ kernel void greedy_finish(device const Choice*partial [[buffer(0)]],device uint*
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(tid<32){best=tid<8?groups[tid]:Choice{-INFINITY,0xffffffffu};best=choose_simd(best);if(tid==0)token[0]=best.index;}
 }
+
+#ifdef RINK_CUDA
+// Convert an ordinary row-major 2-bit projection to warp tiles once at load.
+// Only complete eight-row tiles enter this kernel. Both layouts have the same size.
+kernel void pack_ternary_tiles(device const uint2* src [[buffer(0)]],device uint2* dst [[buffer(1)]],constant Params& p [[buffer(15)]],uint i [[thread_position_in_grid]]) {
+    if(i>=p.u[0]*p.u[1]/32)return;
+    uint groups=p.u[0]/128, tile=i/32, lane=i%32, quad=lane%4;
+    uint row=(tile/groups)*8+lane/4, group=tile%groups;
+    uint2 words=src[(row*groups+group)*4+quad], packed=0;
+    for(uint step=0;step<8;step++){
+        uint2 v=ternary_nibbles(words,step,quad,false);
+        packed.x|=(v.x&15)<<(4*step);
+        packed.y|=(v.y&15)<<(4*step);
+    }
+    dst[i]=packed;
+}
+
+kernel void attention_part_gqa(device const half* q [[buffer(0)]],device const half* k [[buffer(1)]],device const half* v [[buffer(2)]],device float* out [[buffer(3)]] KV_TABLE(4),constant Params& p [[buffer(15)]]) {
+#ifdef RINK_PAGED_KV
+    bonsai_grouped_attention<true>(q,k,v,out,pages,p);
+#else
+    bonsai_grouped_attention<false>(q,k,v,out,nullptr,p);
+#endif
+}
+#endif

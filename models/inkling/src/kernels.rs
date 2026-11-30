@@ -151,8 +151,13 @@ impl<A: Accelerator> Kernels<A> {
             entries.insert(name, device.compile(&SOURCE, name)?);
         }
         if device.kind() == rink_core::AcceleratorKind::Cuda {
-            let name = "matvec_bf16_cooperative";
-            entries.insert(name, device.compile(&SOURCE, name)?);
+            for name in [
+                "matvec_bf16_cooperative",
+                "matmul_cuda_bf16",
+                "expert_cuda_nvfp4",
+            ] {
+                entries.insert(name, device.compile(&SOURCE, name)?);
+            }
         }
         if let Ok(kernel) = device.compile(&TENSOR_SOURCE, "matmul_prefill_tensor") {
             entries.insert("matmul_prefill_tensor", kernel);
@@ -161,6 +166,7 @@ impl<A: Accelerator> Kernels<A> {
         for name in [
             "cache_write",
             "attention_partition_wide",
+            "attention_partition_heads3",
             "attention_partition_prefetch",
             "attention_partition_queries4",
             "attention_partition_queries4_heads3",
