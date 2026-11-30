@@ -197,10 +197,25 @@ impl Codec {
         effort: f32,
         tools: &[Value],
     ) -> Result<Vec<u32>> {
+        Ok(self.chat_prompt_with_header(turns, effort, tools)?.0)
+    }
+
+    /// Return the end of the leading instructions and tool declarations as a
+    /// checkpoint hint; the server still compares exact token IDs on every hit.
+    pub fn chat_prompt_with_header(
+        &self,
+        turns: &[ChatTurn<'_>],
+        effort: f32,
+        tools: &[Value],
+    ) -> Result<(Vec<u32>, usize)> {
         let mut out = Vec::new();
         let s = &self.special;
         self.preamble(&mut out, effort, tools)?;
+        let mut header = None;
         for turn in turns {
+            if !matches!(turn, ChatTurn::System(_)) {
+                header.get_or_insert(out.len());
+            }
             match turn {
                 ChatTurn::System(text) => self.message(&mut out, s.system, "", s.text, text)?,
                 ChatTurn::User(text) => self.message(&mut out, s.user, "", s.text, text)?,
@@ -228,7 +243,7 @@ impl Codec {
                 }
             }
         }
-        Ok(out)
+        Ok((out, header.unwrap_or(0)))
     }
 
     /// The release template permits image parts on named tool messages. The

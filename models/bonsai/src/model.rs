@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
-use rink_core::paged_kv::{Layout, PAGE_TOKENS, PagePool};
+use rink_core::paged_kv::{Layout, PAGE_TOKENS, PagePool, PrefixState};
 use rink_core::{
     Accelerator, AcceleratorKind, Argument, AutoregressiveModel, Buffer, MultiSequenceModel,
     checkpoint::Checkpoint,
@@ -552,6 +552,17 @@ impl<A: Accelerator> Bonsai<A> {
             _ => None,
         };
         Ok(())
+    }
+    fn prefix_buffers(&self, _position: usize) -> Vec<(A::Buffer, usize)> {
+        let mut buffers = Vec::new();
+        for cache in &self.sequences[self.active].caches {
+            if let LayerCache::Linear { history, state } = cache {
+                for buffer in [history, state] {
+                    buffers.push((buffer.clone(), buffer.byte_len()));
+                }
+            }
+        }
+        buffers
     }
     pub fn paged_capacity(&self) -> Option<usize> {
         self.page_pool.as_ref().map(PagePool::capacity)
@@ -1331,6 +1342,42 @@ impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
         );
         self.active = slot;
         Ok(())
+    }
+
+    fn snapshot_prefix(&mut self, budget: usize) -> Result<Option<PrefixState>> {
+        let seq = &self.sequences[self.active];
+        ensure!(
+            !seq.failed && seq.position > 0 && seq.position % PAGE_TOKENS == 0,
+            "prefix state is incomplete"
+        );
+        let position = seq.position;
+        let buffers = self.prefix_buffers(position);
+        let Some(pool) = &mut self.page_pool else {
+            return Ok(None);
+        };
+        // SAFETY: successful prefill initialized all complete KV pages. Each
+        // range is initialized: recurrent and convolution buffers start zeroed and track this precise position.
+        unsafe { pool.snapshot(&mut self.device, self.active, position, &buffers, budget) }
+    }
+
+    fn restore_prefix(&mut self, state: &PrefixState) -> Result<bool> {
+        let seq = &self.sequences[self.active];
+        ensure!(
+            !seq.failed && seq.position == 0,
+            "restore requires a fresh sequence"
+        );
+        if state.tokens() >= seq.capacity {
+            return Ok(false);
+        }
+        let buffers = self.prefix_buffers(state.tokens());
+        let Some(pool) = &mut self.page_pool else {
+            return Ok(false);
+        };
+        if !pool.restore(&mut self.device, self.active, state, &buffers)? {
+            return Ok(false);
+        }
+        self.sequences[self.active].position = state.tokens();
+        Ok(true)
     }
 
     fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()> {

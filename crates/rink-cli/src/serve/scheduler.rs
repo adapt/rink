@@ -1,4 +1,5 @@
 use super::codec::{Codec, ReplyDecoder};
+use super::prefix_cache::{Plan, PrefixCache};
 use super::protocol::{ApiFunction, Settings};
 use anyhow::Result;
 use rink_core::MultiSequenceModel;
@@ -17,16 +18,18 @@ pub(super) enum Output {
 
 pub(super) struct Job {
     pub prompt: Vec<u32>,
+    pub header_tokens: usize,
     pub settings: Settings,
     pub limit: usize,
     pub output: mpsc::Sender<Output>,
     pub _permit: OwnedSemaphorePermit,
 }
-pub(super) type Submission = (Job, oneshot::Sender<Result<()>>);
+pub(super) type Submission = (Job, oneshot::Sender<Result<usize>>);
 
 struct Active<'a> {
     job: Job,
     offset: usize,
+    plan: Plan,
     last_token: Option<u32>,
     generated: usize,
     decoder: ReplyDecoder<'a>,
@@ -41,6 +44,7 @@ impl Active<'_> {
         slot: usize,
         chunk: usize,
         codec: &Codec,
+        cache: &mut PrefixCache,
     ) -> Result<bool> {
         if self.job.output.is_closed() {
             return Ok(true);
@@ -49,11 +53,19 @@ impl Active<'_> {
         let token = if let Some(previous) = self.last_token {
             model.step_greedy(previous)?
         } else {
-            let end = (self.offset + chunk).min(self.job.prompt.len());
+            let end = self
+                .plan
+                .next_end((self.offset + chunk).min(self.job.prompt.len()));
             let part = &self.job.prompt[self.offset..end];
             if end < self.job.prompt.len() {
                 model.prefill_prefix(part)?;
                 self.offset = end;
+                if self.plan.reached(end) {
+                    // A checkpoint is optional. Capture reads only completed state.
+                    if let Err(error) = cache.record(model, &self.job.prompt[..end]) {
+                        eprintln!("prefix snapshot skipped: {error}");
+                    }
+                }
                 return Ok(false);
             }
             model.prefill_greedy(part)?
@@ -97,9 +109,10 @@ fn advance_slot(
     model: &mut impl MultiSequenceModel,
     chunk: usize,
     codec: &Codec,
+    cache: &mut PrefixCache,
 ) -> bool {
     let chat = active.as_mut().expect("scheduler selected an active slot");
-    match chat.advance(model, slot, chunk, codec) {
+    match chat.advance(model, slot, chunk, codec, cache) {
         Ok(false) => return false,
         Ok(true) => {}
         Err(error) if error.is::<rink_core::paged_kv::PagesBusy>() => return false,
@@ -125,6 +138,7 @@ pub(super) fn run(
 ) {
     let mut active: Vec<Option<Active<'_>>> = (0..slots).map(|_| None).collect();
     let mut waiting = VecDeque::new();
+    let mut cache = PrefixCache::default();
     let mut next_prefill = 0;
     let mut memory_blocked = false;
     loop {
@@ -164,11 +178,23 @@ pub(super) fn run(
             while let Some((job, admitted)) = waiting.pop_front() {
                 match model.reserve_slot(id, job.prompt.len() + job.limit) {
                     Ok(()) => {
-                        let _ = admitted.send(Ok(()));
+                        let plan = model
+                            .select_slot(id)
+                            .and_then(|()| cache.prepare(model, &job.prompt, job.header_tokens));
+                        let plan = match plan {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                model.release_slot(id);
+                                let _ = admitted.send(Err(error));
+                                continue;
+                            }
+                        };
+                        let _ = admitted.send(Ok(plan.cached));
                         *slot = Some(Active {
                             decoder: codec.decoder(&job.settings),
                             job,
-                            offset: 0,
+                            offset: plan.cached,
+                            plan,
                             last_token: None,
                             generated: 0,
                         });
@@ -188,7 +214,7 @@ pub(super) fn run(
         }
         for (slot, chat) in active.iter_mut().enumerate() {
             if chat.as_ref().is_some_and(|c| c.last_token.is_some())
-                && advance_slot(slot, chat, model, chunk, codec)
+                && advance_slot(slot, chat, model, chunk, codec, &mut cache)
             {
                 memory_blocked = false;
             }
@@ -205,7 +231,7 @@ pub(super) fn run(
                 } else {
                     chunk
                 };
-            if advance_slot(slot, &mut active[slot], model, prefill, codec) {
+            if advance_slot(slot, &mut active[slot], model, prefill, codec, &mut cache) {
                 memory_blocked = false;
             }
             next_prefill = (slot + 1) % slots;

@@ -197,6 +197,14 @@ pub trait MultiSequenceModel: AutoregressiveModel {
     fn reserve_slot(&mut self, slot: usize, capacity: usize) -> Result<()>;
     fn release_slot(&mut self, slot: usize);
     fn select_slot(&mut self, slot: usize) -> Result<()>;
+    /// Checkpoint a completed prefix on the selected slot, within the host budget.
+    fn snapshot_prefix(&mut self, _budget: usize) -> Result<Option<paged_kv::PrefixState>> {
+        Ok(None)
+    }
+    /// Restore onto a fresh selected slot. A miss leaves it ready for cold prefill.
+    fn restore_prefix(&mut self, _state: &paged_kv::PrefixState) -> Result<bool> {
+        Ok(false)
+    }
     /// Append a non-final prompt chunk and finish device work without sampling.
     fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()>;
 }

@@ -111,6 +111,20 @@ def run(base, model, timing_trials, timing_only):
     if timing_only:
         return
 
+    # Changing the latest question preserves the aligned system prefix.
+    def prefix_usage(system, question):
+        body = {"model": model, "max_tokens": 1, "messages": [
+            {"role": "system", "content": system}, {"role": "user", "content": question}]}
+        with request("/chat/completions", body) as response:
+            usage = json.load(response)["usage"]
+        return usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"]
+
+    system = "First set of instructions. " + "Remember the notebook. " * 100
+    assert prefix_usage(system, "Hello")[1] == 0
+    total, reused = prefix_usage(system, "How are you?")
+    assert reused % 128 == 0 and 0 < total - reused < 160
+    assert prefix_usage("Different instructions. " + system, "Hello")[1] == 0
+
     # Long prompts exercise fragmented, multi-page attention during prefill too.
     # Compare only generated content here: the chunks used by a lone prefill
     # and two scheduled prefills can have different shapes.

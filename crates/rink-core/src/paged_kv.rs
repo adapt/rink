@@ -2,6 +2,8 @@
 //! Sliding-window and recurrent state remain private to each sequence.
 use crate::{Accelerator, Buffer, InsufficientMemory, KvCachePrecision, Result, ensure};
 
+use std::sync::{Arc, Weak};
+
 /// Part of the Metal kernel ABI. One Inkling attention partition covers one page.
 pub const PAGE_TOKENS: usize = 128;
 
@@ -51,11 +53,30 @@ struct Layer<B> {
     buffers: Option<(B, B)>,
 }
 
+/// Only full pages can be shared. A marker identifies one incarnation of a
+/// physical page, including after its former slot has been released.
+pub struct PrefixState {
+    pages: Vec<(u32, Arc<()>)>,
+    private: Vec<Vec<u8>>,
+}
+
+impl PrefixState {
+    pub fn tokens(&self) -> usize {
+        self.pages.len() * PAGE_TOKENS
+    }
+    pub fn bytes(&self) -> usize {
+        self.private.iter().map(Vec::len).sum::<usize>()
+            + self.pages.len() * std::mem::size_of::<(u32, Arc<()>)>()
+    }
+}
+
 pub struct PagePool<B> {
     layers: Vec<Layer<B>>,
     identity: B,
     free: Vec<u32>,
     total: usize,
+    owners: Vec<usize>,
+    markers: Vec<Weak<()>>,
     tables: Vec<Option<Table<B>>>,
 }
 
@@ -91,6 +112,8 @@ impl<B: Buffer> PagePool<B> {
             )?,
             free: (0..pages as u32).rev().collect(),
             total: pages,
+            owners: vec![0; pages],
+            markers: (0..pages).map(|_| Weak::new()).collect(),
             tables: Vec::new(),
         })
     }
@@ -167,23 +190,16 @@ impl<B: Buffer> PagePool<B> {
             return Ok(());
         }
         ensure!(count <= self.free.len(), PagesBusy);
-        if self.tables.len() > 1 {
-            let mut available = self.free.len() - count;
-            let mut claims: Vec<_> = self
-                .tables
-                .iter()
-                .enumerate()
-                .filter_map(|(id, t)| {
-                    let t = t.as_ref()?;
-                    let held = if id == slot { required } else { t.pages.len() };
-                    Some((t.limit - held, held))
-                })
-                .collect();
-            claims.sort_unstable();
-            for (remaining, held) in claims {
-                ensure!(remaining <= available, PagesBusy);
-                available += held;
-            }
+        ensure!(self.can_finish(slot, &[], count), PagesBusy);
+        // Unclaimed cache pages cost no capacity. Overwrite them only after
+        // using the other free pages; stale snapshots then fail by identity.
+        let tail = self.free.len() - count;
+        if self.free[tail..]
+            .iter()
+            .any(|&p| self.markers[p as usize].strong_count() != 0)
+        {
+            self.free
+                .sort_by_key(|&p| self.markers[p as usize].strong_count() == 0);
         }
         let table = self.tables[slot].as_mut().unwrap();
         let new_ids = self.free[self.free.len() - count..].iter().rev().copied();
@@ -205,17 +221,166 @@ impl<B: Buffer> PagePool<B> {
             device.write(&gpu, 0, &bytes)?;
             table.gpu = Some(gpu);
         }
-        table.pages.extend(new_ids);
+        for page in new_ids {
+            self.owners[page as usize] = 1;
+            self.markers[page as usize] = Weak::new();
+            table.pages.push(page);
+        }
         self.free.truncate(self.free.len() - count);
         Ok(())
     }
+    // Simulate finishing in increasing order of remaining claim. A shared
+    // page returns to the allocator only after the last reader finishes.
+    fn can_finish(&self, slot: usize, attach: &[u32], fresh: usize) -> bool {
+        if self.tables.iter().flatten().count() <= 1 {
+            return true;
+        }
+        let mut available = self.free.len() - fresh;
+        let mut refs = self.owners.clone();
+        for &page in attach {
+            let count = &mut refs[page as usize];
+            if *count == 0 {
+                available -= 1;
+            }
+            *count += 1;
+        }
+        let mut claims: Vec<_> = self
+            .tables
+            .iter()
+            .enumerate()
+            .filter_map(|(id, table)| {
+                let table = table.as_ref()?;
+                let extra = if id == slot { attach.len() + fresh } else { 0 };
+                Some((table.limit - table.pages.len() - extra, id))
+            })
+            .collect();
+        claims.sort_unstable();
+        for (remaining, id) in claims {
+            if remaining > available {
+                return false;
+            }
+            let table = self.tables[id].as_ref().unwrap();
+            let extra = if id == slot { attach } else { &[] };
+            for &page in table.pages.iter().chain(extra) {
+                refs[page as usize] -= 1;
+                available += usize::from(refs[page as usize] == 0);
+            }
+            if id == slot {
+                available += fresh;
+            }
+        }
+        true
+    }
+
+    /// Snapshot the initialized, model-private state at an immutable page boundary.
+    /// # Safety
+    /// Every range in `buffers` and the first `position` KV rows of this slot
+    /// must be initialized, and the next model write must append at `position`.
+    pub unsafe fn snapshot<A: Accelerator<Buffer = B>>(
+        &mut self,
+        device: &mut A,
+        slot: usize,
+        position: usize,
+        buffers: &[(B, usize)],
+        budget: usize,
+    ) -> Result<Option<PrefixState>> {
+        ensure!(
+            position > 0 && position % PAGE_TOKENS == 0,
+            "snapshot must end on a page boundary"
+        );
+        let pages = &self.tables[slot].as_ref().expect("resident slot").pages;
+        ensure!(
+            pages.len() == position / PAGE_TOKENS,
+            "snapshot position differs from page table"
+        );
+        let bytes = buffers.iter().map(|(_, bytes)| bytes).sum::<usize>()
+            + pages.len() * std::mem::size_of::<(u32, Arc<()>)>();
+        if bytes > budget {
+            return Ok(None);
+        }
+        let private = buffers
+            .iter()
+            .map(|(b, bytes)| device.read_prefix(b, *bytes))
+            .collect::<Result<_>>()?;
+        let pages = pages
+            .iter()
+            .map(|&id| {
+                let weak = &mut self.markers[id as usize];
+                let marker = weak.upgrade().unwrap_or_else(|| {
+                    let m = Arc::new(());
+                    *weak = Arc::downgrade(&m);
+                    m
+                });
+                (id, marker)
+            })
+            .collect();
+        Ok(Some(PrefixState { pages, private }))
+    }
+
+    pub fn restore<A: Accelerator<Buffer = B>>(
+        &mut self,
+        device: &mut A,
+        slot: usize,
+        state: &PrefixState,
+        buffers: &[(B, usize)],
+    ) -> Result<bool> {
+        let table = self.tables[slot].as_ref().expect("resident slot");
+        ensure!(table.pages.is_empty(), "restore requires a fresh sequence");
+        if state.pages.len() > table.limit
+            || state.pages.iter().any(|(page, marker)| {
+                self.markers
+                    .get(*page as usize)
+                    .is_none_or(|weak| weak.as_ptr() != Arc::as_ptr(marker))
+            })
+        {
+            return Ok(false);
+        }
+        ensure!(
+            buffers.len() == state.private.len()
+                && buffers
+                    .iter()
+                    .zip(&state.private)
+                    .all(|((b, n), data)| *n == data.len() && *n <= b.byte_len()),
+            "incompatible private prefix state"
+        );
+        let pages: Vec<_> = state.pages.iter().map(|(id, _)| *id).collect();
+        if !self.can_finish(slot, &pages, 0) {
+            return Ok(false);
+        }
+        let gpu = if pages.iter().copied().eq(0..pages.len() as u32) {
+            None
+        } else {
+            let gpu = device.allocate(table.limit * 4)?;
+            let bytes: Vec<_> = pages.iter().flat_map(|p| p.to_le_bytes()).collect();
+            device.write(&gpu, 0, &bytes)?;
+            Some(gpu)
+        };
+        for ((buffer, _), data) in buffers.iter().zip(&state.private) {
+            device.write(buffer, 0, data)?;
+        }
+        for &page in &pages {
+            self.owners[page as usize] += 1;
+        }
+        self.free.retain(|p| self.owners[*p as usize] == 0);
+        let table = self.tables[slot].as_mut().unwrap();
+        table.pages = pages;
+        table.gpu = gpu;
+        Ok(true)
+    }
+
     pub fn reset(&mut self, slot: usize) {
         if let Some(table) = self.tables.get_mut(slot).and_then(Option::as_mut) {
             table.gpu = None;
             if table.pages.is_empty() {
                 return;
             }
-            self.free.extend(table.pages.drain(..).rev());
+            for page in table.pages.drain(..).rev() {
+                let refs = &mut self.owners[page as usize];
+                *refs -= 1;
+                if *refs == 0 {
+                    self.free.push(page);
+                }
+            }
             if self.free.len() == self.total && self.tables.len() > 1 {
                 // The next owner can reuse the shared identity table.
                 self.free.clear();

@@ -108,6 +108,20 @@ Its output allowance counts toward its logical limit. Two chats can use
 interleaved pages in the same buffers. Local attention and recurrent state
 stay private to each chat.
 
+The server automatically reuses exact token prefixes across requests to the
+loaded model. It checkpoints complete pages around the system instructions and
+tool declarations, near the end of the prompt, and at matching prefixes learned
+from earlier requests. Concurrent chats can read the same full-attention pages.
+Each restores its own sliding-window and recurrent state from a bounded host
+cache (up to 16 checkpoints and 512 MiB). Active chats can reclaim all GPU pages
+under memory pressure. Restarting the server clears the cache.
+
+`usage.prompt_tokens` counts the whole input. Subtract
+`usage.prompt_tokens_details.cached_tokens` to get the tokens that needed
+prefill. Streaming clients can request these counts with
+`"stream_options": {"include_usage": true}`. The server also logs the three
+counts at admission, before generation starts.
+
 After loading the weights and warming the inference workspace, the server sizes
 the pool from available VRAM on CUDA or the recommended working set on Metal.
 The startup line reports its size.

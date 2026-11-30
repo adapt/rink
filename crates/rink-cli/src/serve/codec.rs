@@ -33,11 +33,11 @@ impl Codec {
         }
     }
 
-    pub fn prompt(&self, messages: &[Message], settings: &Settings) -> Result<Vec<u32>> {
+    pub fn prompt(&self, messages: &[Message], settings: &Settings) -> Result<(Vec<u32>, usize)> {
         let turns = history(messages)?;
         match self {
-            Self::Inkling(c) => c.chat_prompt(&turns, settings.effort, &settings.tools),
-            Self::Bonsai(c) => c.chat_prompt(&turns, settings.effort, &settings.tools),
+            Self::Inkling(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
+            Self::Bonsai(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
         }
     }
 

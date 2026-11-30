@@ -117,7 +117,7 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         "<|message_user|><|content_text|>Next<|end_message|>"
     );
     assert_eq!(
-        codec.prompt(&messages, &Settings::default()).unwrap(),
+        codec.prompt(&messages, &Settings::default()).unwrap().0,
         crate::chat_fixture::wire(&ink, expected)
     );
     let bonsai = crate::bonsai_chat_fixture::tokenizer();
@@ -128,7 +128,7 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
     assert_eq!(
-        codec.prompt(&messages, &Settings::default()).unwrap(),
+        codec.prompt(&messages, &Settings::default()).unwrap().0,
         crate::bonsai_chat_fixture::wire(&bonsai, expected)
     );
     assert!(
@@ -190,11 +190,11 @@ fn api_tools_use_the_native_chat_declarations_and_result_framing() {
         ),
     ] {
         assert_eq!(
-            codec.prompt(&request.messages, &settings).unwrap(),
+            codec.prompt(&request.messages, &settings).unwrap().0,
             expected
         );
         let rendered = tokenizer
-            .decode(&codec.prompt(&history, &settings).unwrap(), false)
+            .decode(&codec.prompt(&history, &settings).unwrap().0, false)
             .unwrap();
         assert!(
             rendered.contains("Rules") && rendered.contains(result),
@@ -272,7 +272,7 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
             for _ in 0..2 {
                 let (job, admitted) = submissions.recv().await.unwrap();
                 assert_eq!(job.settings.tools[0]["name"], "lookup");
-                admitted.send(Ok(())).unwrap();
+                admitted.send(Ok(0)).unwrap();
                 let calls = vec![ApiFunction { name:"lookup".into(), arguments:r#"{"city":"Lima"}"#.into() }];
                 job.output.send(Output::Finished { reason:"tool_calls", tokens:12, calls }).await.unwrap();
             }
@@ -394,6 +394,7 @@ fn memory_pressure_waits_for_a_release_and_rejects_only_a_job_that_cannot_fit_al
         let (output, events) = mpsc::channel(16);
         let (admit, admission) = oneshot::channel();
         let job = Job {
+            header_tokens: 0,
             settings: Settings::default(),
             prompt: vec![token],
             limit,
@@ -435,6 +436,7 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
         let (output, receiver) = mpsc::channel(buffer);
         jobs.try_send((
             Job {
+                header_tokens: 0,
                 settings: Settings::default(),
                 prompt: vec![token; prompt_len],
                 limit,

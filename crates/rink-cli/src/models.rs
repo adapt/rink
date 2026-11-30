@@ -263,6 +263,21 @@ pub mod loaded {
                 Self::Bonsai(m) => m.select_slot(slot),
             }
         }
+        fn snapshot_prefix(
+            &mut self,
+            budget: usize,
+        ) -> Result<Option<rink_core::paged_kv::PrefixState>> {
+            match self {
+                Self::Inkling(m) => m.snapshot_prefix(budget),
+                Self::Bonsai(m) => m.snapshot_prefix(budget),
+            }
+        }
+        fn restore_prefix(&mut self, state: &rink_core::paged_kv::PrefixState) -> Result<bool> {
+            match self {
+                Self::Inkling(m) => m.restore_prefix(state),
+                Self::Bonsai(m) => m.restore_prefix(state),
+            }
+        }
         fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()> {
             match self {
                 Self::Inkling(m) => m.prefill_prefix(tokens),
@@ -325,6 +340,57 @@ mod tests {
             Some(32),
         )
         .unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn prefix_snapshots_fork_private_state_and_survive_only_while_pages_match() {
+        use rink_core::{
+            AutoregressiveModel,
+            KvCachePrecision::{F16, F32},
+            MultiSequenceModel,
+        };
+        for (arch, precision) in [("inkling", F16), ("inkling", F32), ("bonsai", F16)] {
+            let mut model = fixture_model(arch, 512, precision);
+            model.enable_kv_pool(512, 2, Some(512)).unwrap();
+            let prefix: Vec<_> = (0..128).map(|i| 1 + i % 13).collect();
+            let a = [9, 1, 7];
+            let b = [1, 2, 4];
+            let mut cold = |suffix: &[u32]| {
+                model.reserve_slot(0, 512).unwrap();
+                model.select_slot(0).unwrap();
+                model.prefill_prefix(&prefix).unwrap();
+                let logits = model.prefill(suffix).unwrap();
+                model.release_slot(0);
+                logits
+            };
+            let (expected_a, expected_b) = (cold(&a), cold(&b));
+            model.reserve_slot(0, 256).unwrap();
+            model.prefill_prefix(&prefix).unwrap();
+            assert!(model.snapshot_prefix(1).unwrap().is_none());
+            let state = model.snapshot_prefix(usize::MAX).unwrap().unwrap();
+            model.reserve_slot(1, 384).unwrap();
+            model.select_slot(1).unwrap();
+            assert!(model.restore_prefix(&state).unwrap());
+            assert_eq!(model.position(), 128);
+            assert_eq!(model.prefill(&b).unwrap(), expected_b);
+            model.select_slot(0).unwrap();
+            assert_eq!(model.prefill(&a).unwrap(), expected_a);
+            model.release_slot(0);
+            model.release_slot(1);
+            // Cached pages are reclaimable, including when one sequence grows
+            // all the way to the configured context limit.
+            model.reserve_slot(0, 512).unwrap();
+            model.select_slot(0).unwrap();
+            model.prefill_prefix(&vec![3; 512]).unwrap();
+            model.release_slot(0);
+            model.reserve_slot(0, 512).unwrap();
+            assert!(!model.restore_prefix(&state).unwrap());
+            assert_eq!(model.position(), 0);
+            model.prefill_prefix(&prefix).unwrap();
+            assert_eq!(model.prefill(&a).unwrap(), expected_a);
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -1,5 +1,6 @@
 mod auth;
 mod codec;
+mod prefix_cache;
 mod protocol;
 mod scheduler;
 #[cfg(test)]
@@ -249,14 +250,16 @@ async fn complete(
         )
     })?;
     let codec = app.codec.clone();
-    let (prompt, settings, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let settings = Settings::new(request.tools, request.tool_choice, request.reasoning_effort)?;
-        let prompt = codec.prompt(&request.messages, &settings)?;
-        Ok((prompt, settings, permit))
-    })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::invalid)?;
+    let ((prompt, header_tokens), settings, permit) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let settings =
+                Settings::new(request.tools, request.tool_choice, request.reasoning_effort)?;
+            let prompt = codec.prompt(&request.messages, &settings)?;
+            Ok((prompt, settings, permit))
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::invalid)?;
     let prompt_tokens = prompt.len();
     let available = app.context.saturating_sub(prompt_tokens);
     let limit = request
@@ -284,6 +287,7 @@ async fn complete(
         .try_send((
             Job {
                 prompt,
+                header_tokens,
                 settings,
                 limit,
                 output,
@@ -292,7 +296,7 @@ async fn complete(
             admit,
         ))
         .map_err(|_| ApiError::internal("inference worker unavailable"))?;
-    admitted
+    let cached_tokens = admitted
         .await
         .map_err(ApiError::internal)?
         .map_err(|error| {
@@ -315,7 +319,13 @@ async fn complete(
         model: app.name.clone(),
         created: now(),
         prompt_tokens,
+        cached_tokens,
     };
+    eprintln!(
+        "{} prompt_tokens={prompt_tokens} cached_tokens={cached_tokens} prefill_tokens={}",
+        meta.id,
+        prompt_tokens - cached_tokens
+    );
     if request.stream {
         return Ok(stream_reply(
             meta,
@@ -357,6 +367,7 @@ struct Metadata {
     model: String,
     created: u64,
     prompt_tokens: usize,
+    cached_tokens: usize,
 }
 impl Metadata {
     fn tool_calls(&self, calls: Vec<ApiFunction>, streaming: bool) -> Value {
@@ -378,7 +389,7 @@ impl Metadata {
         )
     }
     fn usage(&self, tokens: usize) -> Value {
-        json!({"prompt_tokens":self.prompt_tokens,"completion_tokens":tokens,"total_tokens":self.prompt_tokens+tokens})
+        json!({"prompt_tokens":self.prompt_tokens,"prompt_tokens_details":{"cached_tokens":self.cached_tokens},"completion_tokens":tokens,"total_tokens":self.prompt_tokens+tokens})
     }
 }
 

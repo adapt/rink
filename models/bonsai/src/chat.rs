@@ -231,12 +231,24 @@ impl Codec {
         effort: f32,
         tools: &[Value],
     ) -> Result<Vec<u32>> {
+        Ok(self.chat_prompt_with_header(turns, effort, tools)?.0)
+    }
+
+    /// Return the end of the leading instructions and tool declarations as a
+    /// checkpoint hint; the server still compares exact token IDs on every hit.
+    pub fn chat_prompt_with_header(
+        &self,
+        turns: &[ChatTurn<'_>],
+        effort: f32,
+        tools: &[Value],
+    ) -> Result<(Vec<u32>, usize)> {
         let mut out = Vec::new();
         let (system, turns) = match turns {
             [ChatTurn::System(system), rest @ ..] => (system.trim(), rest),
             _ => ("", turns),
         };
         self.preamble(&mut out, effort, tools, system)?;
+        let header = out.len();
         let format = self.tool_codec(effort);
         for turn in turns {
             match turn {
@@ -268,7 +280,7 @@ impl Codec {
             }
         }
         self.assistant(&mut out, effort)?;
-        Ok(out)
+        Ok((out, header))
     }
 
     fn history_call(&self, out: &mut Vec<u32>, call: &FunctionCall) -> Result<()> {
