@@ -10,6 +10,8 @@ Each model has its own Rust crate, configuration, and accelerator kernels.
 | [Bonsai 2.5 27B](https://prismml.com/news/bonsai-2-5-27b) | Text | Bash and file reading |
 
 Both models use the same forward pass and paged KV cache on Metal and CUDA.
+Full-model throughput and long-context attention timings are available for
+both platforms. [NVIDIA A100](benchmarks/cuda-a100.md) · [Apple M4 Max](benchmarks/paged-kv.md)
 
 ## Requirements
 

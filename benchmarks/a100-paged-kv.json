@@ -1,0 +1,218 @@
+{
+  "device": "NVIDIA A100-SXM4-40GB",
+  "gpu_memory_mib": 40960,
+  "machine_type": "a2-highgpu-1g",
+  "driver": "580.178.04",
+  "cuda_toolkit": "12.9",
+  "runtime_commit": "b639566",
+  "context": 262144,
+  "page_tokens": 128,
+  "precision": "f16",
+  "single_chat": [
+    {
+      "model": "inkling-2-mini",
+      "prompt": 128,
+      "decode": 64,
+      "prefill_tok_per_second": [
+        337.596,
+        365.808,
+        365.816
+      ],
+      "decode_tok_per_second": [
+        51.915,
+        51.923,
+        51.927
+      ],
+      "peak_device_bytes": 29334896640,
+      "generated_ids_sha256": "795341a5643818714931ef6a832999aeeb66d181380cb70479f62b391bfc0e59",
+      "matching_metal_prefix_tokens": 16
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 2048,
+      "decode": 64,
+      "prefill_tok_per_second": [
+        643.312,
+        643.461,
+        643.493
+      ],
+      "decode_tok_per_second": [
+        49.768,
+        49.767,
+        49.766
+      ],
+      "peak_device_bytes": 30129717248,
+      "generated_ids_sha256": "3dee16c3698a1e218280a8653c8546f0d7fb086b9f2672f8bc88919640641c5d",
+      "matching_metal_prefix_tokens": 64
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 8192,
+      "decode": 64,
+      "prefill_tok_per_second": [
+        578.365,
+        578.38,
+        578.424
+      ],
+      "decode_tok_per_second": [
+        47.564,
+        47.548,
+        47.565
+      ],
+      "peak_device_bytes": 30129717248,
+      "generated_ids_sha256": "6c141bba238ad9cb33f6db05d4ad30002a0b05512cecc2f1b3e9b358f4dd6d6c",
+      "matching_metal_prefix_tokens": 64
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "prompt": 128,
+      "decode": 64,
+      "prefill_tok_per_second": [
+        505.595,
+        548.247,
+        548.127
+      ],
+      "decode_tok_per_second": [
+        43.194,
+        43.205,
+        43.195
+      ],
+      "peak_device_bytes": 26262568960,
+      "generated_ids_sha256": "369862f0987f28e77acfbf807549c8da15e218237a8b1dede3934e906e0737d6",
+      "matching_metal_prefix_tokens": 64
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "prompt": 2048,
+      "decode": 64,
+      "prefill_tok_per_second": [
+        637.428,
+        637.897,
+        637.495
+      ],
+      "decode_tok_per_second": [
+        42.16,
+        42.166,
+        42.16
+      ],
+      "peak_device_bytes": 26262568960,
+      "generated_ids_sha256": "f69a9839e47ffbd3a3b3f1f49311d17662f124b3d90e8334d449d65737768f45",
+      "matching_metal_prefix_tokens": 64
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "prompt": 8192,
+      "decode": 64,
+      "prefill_tok_per_second": [
+        453.77,
+        453.666,
+        453.615
+      ],
+      "decode_tok_per_second": [
+        38.157,
+        38.162,
+        38.157
+      ],
+      "peak_device_bytes": 26262568960,
+      "generated_ids_sha256": "1ac91b3b2415588c4c1ff09e895136887575862ecea16f605ecec188d9f47073",
+      "matching_metal_prefix_tokens": 64
+    }
+  ],
+  "attention": [
+    {
+      "model": "inkling",
+      "history_tokens": 128,
+      "query_rows": 128,
+      "direct_ms": 0.156,
+      "interleaved_ms": 0.147
+    },
+    {
+      "model": "inkling",
+      "history_tokens": 2048,
+      "query_rows": 1024,
+      "direct_ms": 8.476,
+      "interleaved_ms": 9.043
+    },
+    {
+      "model": "inkling",
+      "history_tokens": 262144,
+      "query_rows": 1,
+      "direct_ms": 3.884,
+      "interleaved_ms": 3.772
+    },
+    {
+      "model": "inkling",
+      "history_tokens": 262144,
+      "query_rows": 4,
+      "direct_ms": 7.417,
+      "interleaved_ms": 7.691
+    },
+    {
+      "model": "bonsai",
+      "history_tokens": 128,
+      "query_rows": 1,
+      "direct_ms": 0.02,
+      "interleaved_ms": 0.024
+    },
+    {
+      "model": "bonsai",
+      "history_tokens": 2048,
+      "query_rows": 8,
+      "direct_ms": 0.303,
+      "interleaved_ms": 0.314
+    },
+    {
+      "model": "bonsai",
+      "history_tokens": 262144,
+      "query_rows": 1,
+      "direct_ms": 4.254,
+      "interleaved_ms": 4.429
+    },
+    {
+      "model": "bonsai",
+      "history_tokens": 262144,
+      "query_rows": 4,
+      "direct_ms": 13.018,
+      "interleaved_ms": 13.473
+    }
+  ],
+  "concurrent_http": [
+    {
+      "model": "inkling-2-mini",
+      "context": 262144,
+      "shared_pool_tokens": 524288,
+      "sequential_pair_seconds": 8.0,
+      "overlapping_pair_seconds": 8.0,
+      "pairs": 1,
+      "first_visible_seconds": [
+        4.27,
+        3.6
+      ]
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "context": 262144,
+      "shared_pool_tokens": 481152,
+      "sequential_pair_seconds": 9.22,
+      "overlapping_pair_seconds": 9.33,
+      "pairs": 1,
+      "first_visible_seconds": [
+        0.5,
+        0.36
+      ]
+    }
+  ],
+  "inkling_128_token_prompt_comparison": {
+    "first_different_output_position": 17,
+    "compared_logits": 200058,
+    "pearson_correlation": 0.99881897,
+    "cuda": {
+      "1377": 20.5608063,
+      "100887": 20.6242065
+    },
+    "metal": {
+      "1377": 20.3912849,
+      "100887": 19.9298496
+    }
+  }
+}
