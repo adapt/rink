@@ -58,6 +58,48 @@ The Bonsai download needs 8.6 GB of disk space. rink reads its packed weights
 directly. Python and MLX are not needed to run it. See the
 [Bonsai notes](models/bonsai/README.md) for supported features and validation.
 
+## Serve concurrent chats
+
+Select one checkpoint when starting the server on a Metal Mac.
+
+```sh
+cargo run --release -- serve --model checkpoints/bonsai-2.5-27b
+```
+
+Point an OpenAI Chat Completions client at `http://127.0.0.1:8080/v1`.
+The model ID is the checkpoint directory name and is returned by `GET /v1/models`.
+Clients that require an API key can use `local`. The server binds to loopback by
+default and has no authentication.
+
+```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"bonsai-2.5-27b","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
+```
+
+Multiple clients can stream concurrently. Each request supplies its own message
+history, including prior assistant replies, and ends with a user message. The
+server supports text chat with greedy decoding, JSON or SSE responses,
+`max_completion_tokens` (also `max_tokens`), and streaming usage counts.
+The default reply allowance is 16,384 tokens or the remaining context, whichever is
+smaller. Images, tools, and sampling options beyond greedy decoding are outside
+the current server API.
+
+The default context is 262,144 tokens, the same as interactive chat. Each request
+reserves cache space for its formatted prompt plus its reply allowance. The
+worker releases that memory when the request completes or disconnects. Requests
+wait in arrival order when their combined caches would exceed Metal's recommended
+working set. A request that cannot fit even on its own receives HTTP 503.
+
+By default up to two active chats share the weights. The GPU worker advances
+each generating chat one token per round, then
+processes up to 32 prompt tokens for one chat. A chat running alone uses its
+model's native prefill batch. Another 16 requests can wait.
+Use `--max-active`, `--context`, `--prefill-chunk`, and `--max-queued` to
+adjust these limits. Increasing active chats or context requires more GPU memory.
+When all active and waiting slots are occupied, the server returns HTTP 429.
+Disconnecting releases a chat's slot at the next scheduling boundary.
+
 ## Chat
 
 Enter one message per line. Replies appear as the model generates them.

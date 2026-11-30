@@ -11,12 +11,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 clap.workspace = true
 rink-core.workspace = true
 rink-bonsai.workspace = true
 rink-inkling.workspace = true
 rink-tools.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
 tokenizers.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

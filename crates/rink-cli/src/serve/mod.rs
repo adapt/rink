@@ -1,0 +1,354 @@
+mod codec;
+mod scheduler;
+#[cfg(test)]
+mod tests;
+
+use crate::models::loaded::Model;
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::{get, post},
+};
+use codec::Codec;
+use futures_util::{StreamExt, stream};
+use rink_core::{AutoregressiveModel, KvCachePrecision, MultiSequenceModel, chat::TextMessage};
+use scheduler::{Job, Output, Submission};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    net::{SocketAddr, TcpListener},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+struct App {
+    name: String,
+    codec: Arc<Codec>,
+    context: usize,
+    jobs: mpsc::Sender<Submission>,
+    capacity: Arc<Semaphore>,
+    next_id: AtomicU64,
+    started: u64,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn run(
+    path: &Path,
+    listen: SocketAddr,
+    context: usize,
+    slots: usize,
+    queued: usize,
+    chunk: usize,
+) -> Result<()> {
+    let directory = path
+        .canonicalize()
+        .with_context(|| format!("opening {}", path.display()))?;
+    let name = path
+        .file_name()
+        .or_else(|| directory.file_name())
+        .and_then(|s| s.to_str())
+        .context("checkpoint directory must have a UTF-8 name")?
+        .to_owned();
+    let codec = Arc::new(Codec::load(&directory)?);
+    let mut model = Model::load_for_serving(
+        rink_metal::Metal::new()?,
+        &directory,
+        context,
+        KvCachePrecision::F16,
+        None,
+    )?;
+    // Charge the shared prefill/decode workspace before admitting requests.
+    let idle_chunk = model.prefill_batch_limit();
+    let warmup = idle_chunk.min(context);
+    model.reserve_slot(0, warmup)?;
+    model.prefill_greedy(&vec![0; warmup])?;
+    model.release_slot(0);
+    let (send, jobs) = mpsc::channel(slots + queued);
+    let app = Arc::new(App {
+        name: name.clone(),
+        codec: codec.clone(),
+        context,
+        jobs: send,
+        capacity: Arc::new(Semaphore::new(slots + queued)),
+        next_id: AtomicU64::new(1),
+        started: now(),
+    });
+    let router = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(complete))
+        .layer(DefaultBodyLimit::max(
+            context.saturating_mul(128).max(2 << 20),
+        ))
+        .with_state(app);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let listener = TcpListener::bind(listen)?;
+    listener.set_nonblocking(true)?;
+    eprintln!(
+        "Serving {name} on http://{}/v1 ({slots} active chats, {context} tokens each)",
+        listener.local_addr()?
+    );
+    let http = std::thread::spawn(move || {
+        runtime.block_on(async move {
+            axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
+        })
+    });
+    scheduler::run(
+        &mut model,
+        &codec,
+        jobs,
+        slots,
+        chunk.min(idle_chunk),
+        idle_chunk,
+    );
+    http.join()
+        .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))??;
+    Ok(())
+}
+
+async fn models(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(
+        json!({"object":"list","data":[{"id":app.name,"object":"model","created":app.started,"owned_by":"rink"}]}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    model: String,
+    messages: Vec<TextMessage>,
+    #[serde(default, alias = "max_tokens")]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<StreamOptions>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    n: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+struct ApiError(StatusCode, &'static str, String);
+impl ApiError {
+    fn invalid(message: impl ToString) -> Self {
+        Self(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            message.to_string(),
+        )
+    }
+    fn internal(message: impl ToString) -> Self {
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inference_error",
+            message.to_string(),
+        )
+    }
+    fn body(&self) -> Value {
+        let kind = match self.0 {
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+            s if s.is_server_error() => "server_error",
+            _ => "invalid_request_error",
+        };
+        json!({"error":{"message":self.2,"type":kind,"param":null,"code":self.1}})
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.body())).into_response()
+    }
+}
+
+async fn complete(
+    State(app): State<Arc<App>>,
+    body: Result<Json<Request>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = body.map_err(|e| {
+        let status = match e.status() {
+            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+            other => other,
+        };
+        ApiError(status, "invalid_request", e.body_text())
+    })?;
+    if request.model != app.name {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+            format!("This server serves {}", app.name),
+        ));
+    }
+    if request.temperature.is_some_and(|t| t != 0.0)
+        || request.top_p.is_some_and(|p| p != 1.0)
+        || request.n.is_some_and(|n| n != 1)
+    {
+        return Err(ApiError::invalid(
+            "Rink supports greedy decoding with temperature 0, top_p 1 and n 1",
+        ));
+    }
+    if request.stream_options.is_some() && !request.stream {
+        return Err(ApiError::invalid("stream_options requires stream=true"));
+    }
+    let permit = app.capacity.clone().try_acquire_owned().map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "queue_full",
+            "All chat and queue slots are occupied".into(),
+        )
+    })?;
+    let codec = app.codec.clone();
+    let (prompt, permit) =
+        tokio::task::spawn_blocking(move || (codec.prompt(&request.messages), permit))
+            .await
+            .map_err(ApiError::internal)?;
+    let prompt = prompt.map_err(ApiError::invalid)?;
+    let prompt_tokens = prompt.len();
+    let available = app.context.saturating_sub(prompt_tokens);
+    let limit = request
+        .max_completion_tokens
+        .unwrap_or(available.min(crate::CHAT_REPLY_TOKENS));
+    if limit == 0 || limit > available {
+        return Err(ApiError::invalid(format!(
+            "prompt uses {prompt_tokens} tokens; reply must fit in the remaining {available} tokens"
+        )));
+    }
+    let (output, mut events) = mpsc::channel(64);
+    let (admit, admitted) = oneshot::channel();
+    app.jobs
+        .try_send((
+            Job {
+                prompt,
+                limit,
+                output,
+                _permit: permit,
+            },
+            admit,
+        ))
+        .map_err(|_| ApiError::internal("inference worker unavailable"))?;
+    admitted
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|error| {
+            if error.is::<rink_core::InsufficientMemory>() {
+                ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "insufficient_memory",
+                    error.to_string(),
+                )
+            } else {
+                ApiError::internal(error)
+            }
+        })?;
+    let meta = Metadata {
+        id: format!(
+            "chatcmpl-rink-{}-{}",
+            app.started,
+            app.next_id.fetch_add(1, Ordering::Relaxed)
+        ),
+        model: app.name.clone(),
+        created: now(),
+        prompt_tokens,
+    };
+    if request.stream {
+        return Ok(stream_reply(
+            meta,
+            events,
+            request.stream_options.is_some_and(|s| s.include_usage),
+        ));
+    }
+    let mut text = String::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            Output::Text(delta) => text.push_str(&delta),
+            Output::Failed(error) => return Err(ApiError::internal(error)),
+            Output::Finished { reason, tokens } => {
+                let mut reply = meta.response("chat.completion", json!([{"index":0,"message":{"role":"assistant","content":text},"finish_reason":reason}]));
+                reply["usage"] = meta.usage(tokens);
+                return Ok(Json(reply).into_response());
+            }
+        }
+    }
+    Err(ApiError::internal("inference output interrupted"))
+}
+
+struct Metadata {
+    id: String,
+    model: String,
+    created: u64,
+    prompt_tokens: usize,
+}
+impl Metadata {
+    fn response(&self, object: &str, choices: Value) -> Value {
+        json!({"id":self.id,"object":object,"created":self.created,"model":self.model,"choices":choices})
+    }
+    fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
+        self.response(
+            "chat.completion.chunk",
+            json!([{"index":0,"delta":delta,"finish_reason":finish}]),
+        )
+    }
+    fn usage(&self, tokens: usize) -> Value {
+        json!({"prompt_tokens":self.prompt_tokens,"completion_tokens":tokens,"total_tokens":self.prompt_tokens+tokens})
+    }
+}
+
+fn stream_reply(meta: Metadata, events: mpsc::Receiver<Output>, usage: bool) -> Response {
+    let initial = meta.chunk(json!({"role":"assistant","content":""}), None);
+    let stream = stream::unfold(Some((meta, events)), move |state| async move {
+        let (meta, mut events) = state?;
+        let values = match events.recv().await {
+            Some(Output::Text(text)) => {
+                let delta = meta.chunk(json!({"content":text}), None);
+                return Some((vec![delta], Some((meta, events))));
+            }
+            Some(Output::Finished { reason, tokens }) => {
+                let mut values = vec![meta.chunk(json!({}), Some(reason))];
+                if usage {
+                    let mut chunk = meta.response("chat.completion.chunk", json!([]));
+                    chunk["usage"] = meta.usage(tokens);
+                    values.push(chunk);
+                }
+                values
+            }
+            Some(Output::Failed(error)) => vec![ApiError::internal(error).body()],
+            None => vec![ApiError::internal("inference output interrupted").body()],
+        };
+        Some((values, None))
+    });
+    let events = stream::iter([initial])
+        .chain(stream.flat_map(stream::iter))
+        .map(move |mut value| {
+            if usage && value.get("choices").is_some() && value.get("usage").is_none() {
+                value["usage"] = Value::Null;
+            }
+            Ok::<_, Infallible>(Event::default().data(value.to_string()))
+        })
+        .chain(stream::iter([Ok(Event::default().data("[DONE]"))]));
+    Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}

@@ -4,7 +4,12 @@ use rink_core::KvCachePrecision;
 #[cfg(target_os = "macos")]
 mod bonsai;
 mod models;
+#[cfg(target_os = "macos")]
+mod serve;
 use std::path::PathBuf;
+
+const CHAT_CONTEXT: usize = 262_144;
+const CHAT_REPLY_TOKENS: usize = 16_384;
 
 #[cfg(any(target_os = "macos", test))]
 mod agent;
@@ -129,6 +134,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve concurrent OpenAI-compatible text chats from one Metal checkpoint.
+    Serve {
+        #[arg(long, default_value = "checkpoints/inkling-2-mini")]
+        model: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+        /// Maximum token count for one chat, including its reply.
+        #[arg(long, default_value_t = CHAT_CONTEXT)]
+        context: usize,
+        /// Maximum concurrent chats. Requests also need room in Metal's working set.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..))]
+        max_active: u16,
+        /// Number of additional requests that can wait for a slot.
+        #[arg(long, default_value_t = 16)]
+        max_queued: u16,
+        /// Maximum prompt tokens per round while multiple chats are active.
+        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
+        prefill_chunk: u16,
+    },
     /// Benchmark fixed prompt/decode lengths; emit JSON with Metal counters and timings.
     Bench {
         #[arg(long, default_value = "checkpoints/inkling-2-mini")]
@@ -167,10 +191,10 @@ enum Command {
         #[arg(long, default_value = "checkpoints/inkling-2-mini")]
         model: PathBuf,
         /// Maximum generated tokens per reply or /continue, including thinking and tool calls.
-        #[arg(long, default_value_t = 16384)]
+        #[arg(long, default_value_t = CHAT_REPLY_TOKENS)]
         max_tokens: usize,
         /// Maximum cached sequence length across the entire conversation.
-        #[arg(long, default_value_t = 262144)]
+        #[arg(long, default_value_t = CHAT_CONTEXT)]
         context: usize,
         /// KV-cache storage precision: f16 or f32; attention accumulates in f32.
         #[arg(long, default_value = "f16")]
@@ -292,6 +316,35 @@ mod generation_tests {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Serve {
+            model,
+            listen,
+            context,
+            max_active,
+            max_queued,
+            prefill_chunk,
+        } => {
+            ensure!(
+                context >= 2,
+                "--context must leave room for a prompt and reply"
+            );
+            #[cfg(target_os = "macos")]
+            {
+                serve::run(
+                    &model,
+                    listen,
+                    context,
+                    max_active.into(),
+                    max_queued.into(),
+                    prefill_chunk.into(),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (model, listen, max_active, max_queued, prefill_chunk);
+                anyhow::bail!("serving requires macOS with Metal")
+            }
+        }
         Command::Bench {
             model,
             prompt_tokens,

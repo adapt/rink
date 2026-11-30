@@ -195,6 +195,31 @@ impl Codec {
             effort,
         }
     }
+
+    /// Render text-only history with the template's thinking-disabled generation prefix.
+    pub fn text_prompt(&self, messages: &[rink_core::chat::TextMessage]) -> Result<Vec<u32>> {
+        use rink_core::chat::TextRole;
+        let mut out = Vec::new();
+        for (index, message) in messages.iter().enumerate() {
+            match message.role {
+                TextRole::System => {
+                    ensure!(index == 0, "Bonsai expects a system message at the start");
+                    if !message.content.trim().is_empty() {
+                        self.message(&mut out, "system", &message.content)?;
+                    }
+                }
+                TextRole::User => self.message(&mut out, "user", &message.content)?,
+                TextRole::Assistant => {
+                    self.assistant(&mut out, 0.0)?;
+                    self.text(&mut out, message.content.trim())?;
+                    out.push(self.end);
+                    self.text(&mut out, "\n")?;
+                }
+            }
+        }
+        self.assistant(&mut out, 0.0)?;
+        Ok(out)
+    }
     pub fn parser(&self, effort: f32, tools: &[Value]) -> ResponseParser {
         ResponseParser {
             think: self.think,

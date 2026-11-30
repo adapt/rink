@@ -2,6 +2,42 @@
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextRole {
+    #[serde(alias = "developer")]
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextMessage {
+    pub role: TextRole,
+    #[serde(deserialize_with = "text_content")]
+    pub content: String,
+}
+
+fn text_content<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Part {
+        Text { text: String },
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Content {
+        String(String),
+        Parts(Vec<Part>),
+    }
+    Ok(match Content::deserialize(deserializer)? {
+        Content::String(text) => text,
+        Content::Parts(parts) => parts.into_iter().map(|Part::Text { text }| text).collect(),
+    })
+}
+
 #[derive(Debug)]
 pub struct Invocation {
     pub name: String,

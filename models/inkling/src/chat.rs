@@ -177,6 +177,31 @@ impl Codec {
         Ok(out)
     }
 
+    /// Render a self-contained text chat, including prior assistant turns.
+    pub fn text_prompt(&self, messages: &[rink_core::chat::TextMessage]) -> Result<Vec<u32>> {
+        use rink_core::chat::TextRole;
+        let mut out = Vec::new();
+        self.message(
+            &mut out,
+            self.special.system,
+            "",
+            self.special.text,
+            "Thinking effort level: 0",
+        )?;
+        for message in messages {
+            let author = match message.role {
+                TextRole::System => self.special.system,
+                TextRole::User => self.special.user,
+                TextRole::Assistant => self.special.model,
+            };
+            self.message(&mut out, author, "", self.special.text, &message.content)?;
+            if message.role == TextRole::Assistant {
+                out.push(self.eos());
+            }
+        }
+        Ok(out)
+    }
+
     /// The release template permits image parts on named tool messages. The
     /// processor expands the image marker to one placeholder per visual tile.
     pub fn tool_image(&self, name: &str, image_tokens: usize) -> Result<Vec<u32>> {

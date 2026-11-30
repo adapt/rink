@@ -44,7 +44,7 @@ fn load(directory: &Path, context: usize, batch: Option<usize>) -> Result<Bonsai
         batch.unwrap_or(rink_bonsai::DEFAULT_PREFILL_BATCH),
     )
 }
-fn codec(directory: &Path) -> Result<Codec> {
+pub(crate) fn codec(directory: &Path) -> Result<Codec> {
     let codec = Codec::new(
         tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
             .map_err(anyhow::Error::msg)?,
