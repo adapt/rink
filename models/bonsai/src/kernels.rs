@@ -108,32 +108,33 @@ impl<A: Accelerator> Kernels<A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
-        // SAFETY: identical kernel ABI, using contiguous KV storage.
-        unsafe { self.run_with_pages(device, name, buffers, None, p, threads, group) }
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn run_with_pages(
-        &self,
-        device: &mut A,
-        name: &str,
-        buffers: &[&A::Buffer],
-        pages: Option<&A::Buffer>,
-        p: Params,
-        threads: usize,
-        group: usize,
-    ) -> Result<()> {
         assert!(buffers.len() <= 15);
         let mut args = std::array::from_fn::<_, 16, _>(|_| Argument::Skip);
         for (arg, b) in args.iter_mut().zip(buffers) {
             *arg = Argument::Buffer(*b);
         }
-        let kernel = if let Some(table) = pages {
-            assert!(buffers.len() < 15);
-            args[buffers.len()] = Argument::Buffer(table);
-            &self.paged[name]
-        } else {
-            &self.entries[name]
-        };
+        args[15] = Argument::Bytes(bytemuck::bytes_of(&p));
+        // SAFETY: the caller supplies the validated model-owned ABI.
+        unsafe { device.dispatch(&self.entries[name], &args, threads, group) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn run_paged(
+        &self,
+        device: &mut A,
+        name: &str,
+        buffers: &[&A::Buffer],
+        pages: &A::Buffer,
+        p: Params,
+        threads: usize,
+        group: usize,
+    ) -> Result<()> {
+        assert!(buffers.len() < 15);
+        let mut args = std::array::from_fn::<_, 16, _>(|_| Argument::Skip);
+        for (arg, b) in args.iter_mut().zip(buffers) {
+            *arg = Argument::Buffer(*b);
+        }
+        args[buffers.len()] = Argument::Buffer(pages);
+        let kernel = &self.paged[name];
         args[15] = Argument::Bytes(bytemuck::bytes_of(&p));
         // SAFETY: the caller supplies the validated model-owned ABI.
         unsafe { device.dispatch(kernel, &args, threads, group) }

@@ -46,19 +46,20 @@ struct Table<B> {
     limit: usize,
 }
 
+struct Layer<B> {
+    bytes: usize,
+    buffers: Option<(B, B)>,
+}
+
 pub struct PagePool<B> {
-    layers: Vec<Option<(B, B)>>,
+    layers: Vec<Layer<B>>,
     free: Vec<u32>,
     total: usize,
     tables: Vec<Option<Table<B>>>,
 }
 
 impl<B: Buffer> PagePool<B> {
-    pub fn new<A: Accelerator<Buffer = B>>(
-        device: &mut A,
-        layout: &Layout,
-        pages: usize,
-    ) -> Result<Self> {
+    pub fn new(layout: &Layout, pages: usize) -> Result<Self> {
         ensure!(
             pages > 0 && pages <= u32::MAX as usize / PAGE_TOKENS,
             "invalid KV page count"
@@ -68,21 +69,14 @@ impl<B: Buffer> PagePool<B> {
             tokens <= layout.max_tokens(usize::MAX),
             "KV slab exceeds shader address range"
         );
-        let mut layers = Vec::with_capacity(layout.widths.len());
-        for &row in &layout.widths {
-            layers.push(if row == 0 {
-                None
-            } else {
-                let bytes = tokens * row * layout.precision.bytes();
-                // SAFETY: the page table exposes only rows initialized by the owning sequence.
-                unsafe {
-                    Some((
-                        device.allocate_uninitialized(bytes)?,
-                        device.allocate_uninitialized(bytes)?,
-                    ))
-                }
-            });
-        }
+        let layers = layout
+            .widths
+            .iter()
+            .map(|row| Layer {
+                bytes: tokens * row * layout.precision.bytes(),
+                buffers: None,
+            })
+            .collect();
         Ok(Self {
             layers,
             free: (0..pages as u32).rev().collect(),
@@ -90,11 +84,37 @@ impl<B: Buffer> PagePool<B> {
             tables: Vec::new(),
         })
     }
+    /// Back a multi-chat pool before admission. A standalone model creates the
+    /// same buffers in its ordinary per-layer allocation order.
+    pub fn preallocate<A: Accelerator<Buffer = B>>(&mut self, device: &mut A) -> Result<()> {
+        for layer in 0..self.layers.len() {
+            // SAFETY: retain the allocations without reading any rows.
+            unsafe {
+                self.layer(device, layer)?;
+            }
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// Both slabs contain uninitialized and other sequences' rows. Callers must
     /// write only owned pages and read only rows initialized by that sequence.
-    pub unsafe fn layer(&self, index: usize) -> Option<&(B, B)> {
-        self.layers[index].as_ref()
+    pub unsafe fn layer<A: Accelerator<Buffer = B>>(
+        &mut self,
+        device: &mut A,
+        index: usize,
+    ) -> Result<Option<(B, B)>> {
+        let layer = &mut self.layers[index];
+        if layer.bytes != 0 && layer.buffers.is_none() {
+            // SAFETY: callers may only read previously written logical rows.
+            layer.buffers = unsafe {
+                Some((
+                    device.allocate_uninitialized(layer.bytes)?,
+                    device.allocate_uninitialized(layer.bytes)?,
+                ))
+            };
+        }
+        Ok(layer.buffers.clone())
     }
     pub fn table(&self, slot: usize) -> Option<&B> {
         self.tables[slot]

@@ -268,10 +268,12 @@ impl<A: Accelerator> Inkling<A> {
         if layout.bytes_per_token() == 0 {
             return Ok(());
         }
+        let mut pool = PagePool::new(&layout, pages)?;
         if slots > 1 {
             self.kernels.enable_paging(&mut self.device)?;
+            pool.preallocate(&mut self.device)?;
         }
-        self.page_pool = Some(PagePool::new(&mut self.device, &layout, pages)?);
+        self.page_pool = Some(pool);
         Ok(())
     }
     pub fn paged_capacity(&self) -> Option<usize> {
@@ -385,8 +387,19 @@ impl<A: Accelerator> Inkling<A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
-        self.run_kv(None, name, buffers, ints, floats, threads, group)
+        // SAFETY: each call site follows the ABI in kernels.metal, with owned device buffers.
+        unsafe {
+            self.kernels.run(
+                &mut self.device,
+                name,
+                buffers,
+                Params::new(ints, floats),
+                threads,
+                group,
+            )
+        }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn run_kv(
         &mut self,
@@ -398,9 +411,12 @@ impl<A: Accelerator> Inkling<A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
+        let Some(table) = table else {
+            return self.run(name, buffers, ints, floats, threads, group);
+        };
         // SAFETY: each call site follows the ABI in kernels.metal, with owned device buffers.
         unsafe {
-            self.kernels.run_with_pages(
+            self.kernels.run_paged(
                 &mut self.device,
                 name,
                 buffers,
@@ -1697,12 +1713,12 @@ impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
                 .context("KV cache size overflow")?;
             // SAFETY: attention reads only previous positions committed by
             // cache_write; current positions come from the fresh K/V tensors.
-            let (keys, values) = match self
-                .page_pool
-                .as_ref()
-                .and_then(|p| unsafe { p.layer(visit.cache) })
-            {
-                Some(pair) => pair.clone(),
+            let shared = match &mut self.page_pool {
+                Some(pool) => unsafe { pool.layer(&mut self.device, visit.cache)? },
+                None => None,
+            };
+            let (keys, values) = match shared {
+                Some(pair) => pair,
                 None => unsafe {
                     (
                         self.device.allocate_uninitialized(bytes)?,

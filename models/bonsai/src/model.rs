@@ -526,10 +526,12 @@ impl<A: Accelerator> Bonsai<A> {
         if layout.bytes_per_token() == 0 {
             return Ok(());
         }
+        let mut pool = PagePool::new(&layout, pages)?;
         if slots > 1 {
             self.kernels.enable_paging(&mut self.device)?;
+            pool.preallocate(&mut self.device)?;
         }
-        self.page_pool = Some(PagePool::new(&mut self.device, &layout, pages)?);
+        self.page_pool = Some(pool);
         Ok(())
     }
     pub fn paged_capacity(&self) -> Option<usize> {
@@ -987,8 +989,20 @@ impl<A: Accelerator> Runner<'_, A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
-        self.run_kv(None, name, buffers, ints, floats, threads, group)
+        // SAFETY: private forward graph, validated weight shapes/configuration and
+        // scratch/cache extents. Each kernel's write/read prefix is described above.
+        unsafe {
+            self.kernels.run(
+                self.device,
+                name,
+                buffers,
+                Params::new(ints, floats),
+                threads,
+                group,
+            )
+        }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn run_kv(
         &mut self,
@@ -1000,10 +1014,13 @@ impl<A: Accelerator> Runner<'_, A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
+        let Some(table) = table else {
+            return self.run(name, buffers, ints, floats, threads, group);
+        };
         // SAFETY: private forward graph, validated weight shapes/configuration and
         // scratch/cache extents. Each kernel's write/read prefix is described above.
         unsafe {
-            self.kernels.run_with_pages(
+            self.kernels.run_paged(
                 self.device,
                 name,
                 buffers,
@@ -1231,16 +1248,19 @@ impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
             caches.push(if t.is_full(i) {
                 let bytes = requested * t.num_key_value_heads * t.head_dim * 2;
                 // SAFETY: attention reads only the prefix written by this sequence.
-                let (keys, values) =
-                    match self.page_pool.as_ref().and_then(|p| unsafe { p.layer(i) }) {
-                        Some(pair) => pair.clone(),
-                        None => unsafe {
-                            (
-                                self.device.allocate_uninitialized(bytes)?,
-                                self.device.allocate_uninitialized(bytes)?,
-                            )
-                        },
-                    };
+                let shared = match &mut self.page_pool {
+                    Some(pool) => unsafe { pool.layer(&mut self.device, i)? },
+                    None => None,
+                };
+                let (keys, values) = match shared {
+                    Some(pair) => pair,
+                    None => unsafe {
+                        (
+                            self.device.allocate_uninitialized(bytes)?,
+                            self.device.allocate_uninitialized(bytes)?,
+                        )
+                    },
+                };
                 LayerCache::Full { keys, values }
             } else {
                 let qkv = t.linear_keys() * 2 + t.linear_values();

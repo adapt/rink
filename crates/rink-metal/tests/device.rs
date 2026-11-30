@@ -8,7 +8,7 @@ fn page_grants_preserve_a_completion_order_and_restore_direct_addressing() {
     use rink_core::paged_kv::{PAGE_TOKENS, PagePool, PagesBusy};
     let mut device = Metal::new().unwrap();
     let layout = rink_core::paged_kv::Layout::new(vec![2], rink_core::KvCachePrecision::F16);
-    let mut pool = PagePool::new(&mut device, &layout, 3).unwrap();
+    let mut pool = PagePool::new(&layout, 3).unwrap();
     for slot in 0..2 {
         pool.open(slot, 3 * PAGE_TOKENS).unwrap();
     }
