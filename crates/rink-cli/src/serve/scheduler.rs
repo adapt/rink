@@ -1,9 +1,9 @@
 use super::codec::{Codec, ReplyDecoder};
 use super::prefix_cache::{Plan, PrefixCache};
 use super::protocol::{ApiFunction, Settings};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rink_core::MultiSequenceModel;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 pub(super) enum Output {
@@ -17,6 +17,7 @@ pub(super) enum Output {
 }
 
 pub(super) struct Job {
+    pub id: String,
     pub prompt: Vec<u32>,
     pub header_tokens: usize,
     pub settings: Settings,
@@ -30,6 +31,7 @@ struct Active<'a> {
     job: Job,
     offset: usize,
     plan: Plan,
+    admitted_at: Instant,
     last_token: Option<u32>,
     generated: usize,
     decoder: ReplyDecoder<'a>,
@@ -49,31 +51,49 @@ impl Active<'_> {
         if self.job.output.is_closed() {
             return Ok(true);
         }
-        model.select_slot(slot)?;
+        model.select_slot(slot).context("selecting sequence")?;
         let token = if let Some(previous) = self.last_token {
-            model.step_greedy(previous)?
+            model.step_greedy(previous).context("decoding token")?
         } else {
             let end = self
                 .plan
                 .next_end((self.offset + chunk).min(self.job.prompt.len()));
             let part = &self.job.prompt[self.offset..end];
             if end < self.job.prompt.len() {
-                model.prefill_prefix(part)?;
+                model.prefill_prefix(part).context("prefilling prefix")?;
                 self.offset = end;
                 if self.plan.reached(end) {
                     // A checkpoint is optional. Capture reads only completed state.
                     if let Err(error) = cache.record(model, &self.job.prompt[..end]) {
-                        eprintln!("prefix snapshot skipped: {error}");
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event":"prefix_snapshot_skipped","request_id":self.job.id,"error":format!("{error:#}")})
+                        );
                     }
                 }
                 return Ok(false);
             }
-            model.prefill_greedy(part)?
+            let token = model
+                .prefill_greedy(part)
+                .context("prefilling final prompt chunk")?;
+            self.offset = end;
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"prefill_complete", "request_id":self.job.id,
+                    "prefill_tokens":end-self.plan.cached,
+                    "elapsed_ms":self.admitted_at.elapsed().as_millis()
+                })
+            );
+            token
         };
 
         self.generated += 1;
         let (reason, calls) = if codec.is_stop(token) {
-            let calls = self.decoder.finish(&self.job.settings)?;
+            let calls = self
+                .decoder
+                .finish(&self.job.settings)
+                .context("finishing response parser")?;
             (
                 if calls.is_empty() {
                     "stop"
@@ -83,9 +103,19 @@ impl Active<'_> {
                 calls,
             )
         } else {
-            if let Some(text) = self.decoder.push(token)? {
-                if self.job.output.try_send(Output::Text(text)).is_err() {
-                    return Ok(true);
+            if let Some(text) = self
+                .decoder
+                .push(token)
+                .context("parsing generated token")?
+            {
+                // The sole sender keeps one slot for a terminal error or finish.
+                anyhow::ensure!(self.job.output.capacity() > 1, "client output buffer full");
+                match self.job.output.try_send(Output::Text(text)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => return Ok(true),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        anyhow::bail!("client output buffer full")
+                    }
                 }
             }
             if self.generated < self.job.limit {
@@ -94,11 +124,15 @@ impl Active<'_> {
             }
             ("length", Vec::new())
         };
-        let _ = self.job.output.try_send(Output::Finished {
-            reason,
-            tokens: self.generated,
-            calls,
-        });
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.job.output.try_send(Output::Finished {
+                reason,
+                tokens: self.generated,
+                calls,
+            })
+        {
+            anyhow::bail!("client output buffer full at completion");
+        }
         Ok(true)
     }
 }
@@ -117,10 +151,16 @@ fn advance_slot(
         Ok(true) => {}
         Err(error) if error.is::<rink_core::paged_kv::PagesBusy>() => return false,
         Err(error) => {
-            let _ = chat
-                .job
-                .output
-                .try_send(Output::Failed(format!("{error:#}")));
+            let message = format!("{error:#}");
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"request_error", "request_id":chat.job.id, "stage":"inference",
+                    "slot":slot, "prompt_tokens":chat.job.prompt.len(), "cached_tokens":chat.plan.cached,
+                    "processed_tokens":chat.offset, "completion_tokens":chat.generated, "error":message
+                })
+            );
+            let _ = chat.job.output.try_send(Output::Failed(message));
         }
     }
     *active = None;
@@ -195,6 +235,7 @@ pub(super) fn run(
                             job,
                             offset: plan.cached,
                             plan,
+                            admitted_at: Instant::now(),
                             last_token: None,
                             generated: 0,
                         });
@@ -225,12 +266,11 @@ pub(super) fn run(
             .map(|i| (next_prefill + i) % slots)
             .find(|&i| active[i].as_ref().is_some_and(|c| c.last_token.is_none()))
         {
-            let prefill =
-                if active.iter().flatten().count() == 1 && waiting.is_empty() && jobs.is_empty() {
-                    idle_chunk
-                } else {
-                    chunk
-                };
+            let decoding = active
+                .iter()
+                .flatten()
+                .any(|chat| chat.last_token.is_some());
+            let prefill = if decoding { chunk } else { idle_chunk };
             if advance_slot(slot, &mut active[slot], model, prefill, codec, &mut cache) {
                 memory_blocked = false;
             }

@@ -284,7 +284,8 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
                 body["stream_options"] = json!({"include_usage":true});
             }
             let request = serde_json::from_value(body).unwrap();
-            let response = complete(State(app.clone()), Ok(Json(request))).await.unwrap_or_else(|e| panic!("{}", e.2));
+            let response = complete(State(app.clone()), Ok(Json(request))).await;
+            assert!(response.headers().contains_key("x-request-id"));
             let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
             let call = if streaming {
                 let text = std::str::from_utf8(&bytes).unwrap();
@@ -312,6 +313,52 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
             assert_eq!(call["function"],json!({"name":"lookup","arguments":r#"{"city":"Lima"}"#}));
         }
         worker.await.unwrap();
+    });
+}
+
+#[test]
+fn worker_failures_reach_json_and_streaming_clients_with_the_request_id() {
+    use axum::body::to_bytes;
+    let codec =
+        Codec::Inkling(rink_inkling::chat::Codec::new(crate::chat_fixture::tokenizer()).unwrap());
+    let (jobs, mut submissions) = mpsc::channel::<Submission>(1);
+    let app = Arc::new(App {
+        name: "tiny".into(),
+        codec: Arc::new(codec),
+        context: 4096,
+        pool_tokens: 4096,
+        jobs,
+        capacity: Arc::new(Semaphore::new(1)),
+        next_id: AtomicU64::new(1),
+        started: 0,
+    });
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+        for (index,(stream,interrupted)) in [(false,false),(true,false),(true,true),(false,true)].into_iter().enumerate() {
+            let request = serde_json::from_value(json!({
+                "model":"tiny","messages":[{"role":"user","content":"Hi"}],"max_tokens":5,"stream":stream
+            })).unwrap();
+            let call = complete(State(app.clone()), Ok(Json(request)));
+            let worker = async {
+                let (job,admitted)=submissions.recv().await.unwrap();
+                admitted.send(Ok(0)).unwrap();
+                if !interrupted {
+                    job.output.send(Output::Failed("parsing generated token: expected an assistant message".into())).await.unwrap();
+                }
+                job.id
+            };
+            let (response,id) = futures_util::future::join(call,worker).await;
+            assert_eq!(id,format!("chatcmpl-rink-0-{}",index+1));
+            assert_eq!(response.headers()["x-request-id"],id);
+            assert_eq!(response.status(),if stream {StatusCode::OK} else {StatusCode::INTERNAL_SERVER_ERROR});
+            let body=to_bytes(response.into_body(),8192).await.unwrap();
+            let error:Value=if stream {
+                let body=std::str::from_utf8(&body).unwrap();
+                assert!(body.contains("data: [DONE]"));
+                body.lines().filter_map(|l|l.strip_prefix("data: ")).filter_map(|l|serde_json::from_str::<Value>(l).ok()).find(|v|v.get("error").is_some()).unwrap()
+            } else {serde_json::from_slice(&body).unwrap()};
+            assert_eq!(error["error"]["code"],"inference_error");
+            assert_eq!(error["error"]["message"],if interrupted {"inference output interrupted"} else {"parsing generated token: expected an assistant message"});
+        }
     });
 }
 
@@ -394,6 +441,7 @@ fn memory_pressure_waits_for_a_release_and_rejects_only_a_job_that_cannot_fit_al
         let (output, events) = mpsc::channel(16);
         let (admit, admission) = oneshot::channel();
         let job = Job {
+            id: "test".into(),
             header_tokens: 0,
             settings: Settings::default(),
             prompt: vec![token],
@@ -432,10 +480,11 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
     let codec = Codec::Bonsai(rink_bonsai::chat::Codec::new(t).unwrap());
     let capacity = Arc::new(Semaphore::new(4));
     let (jobs, rx) = mpsc::channel(4);
-    let enqueue = |token: u32, prompt_len, limit, buffer| {
-        let (output, receiver) = mpsc::channel(buffer);
+    let enqueue = |token: u32, prompt_len, limit, buffer: usize| {
+        let (output, receiver) = mpsc::channel(buffer + 1);
         jobs.try_send((
             Job {
+                id: "test".into(),
                 header_tokens: 0,
                 settings: Settings::default(),
                 prompt: vec![token; prompt_len],
@@ -448,7 +497,7 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
         .unwrap();
         receiver
     };
-    let mut slow = enqueue(ids[0], 5, 99, 1);
+    let mut slow = enqueue(ids[0], 13, 99, 1);
     let mut survivor = enqueue(ids[1], 1, 6, 10);
     drop(enqueue(ids[2], 1, 6, 1));
     let mut replacement = enqueue(ids[3], 1, 2, 10);
@@ -459,7 +508,7 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
     assert_eq!(
         model.work[..4],
         [
-            (0, vec![ids[0]; 2]),
+            (0, vec![ids[0]; 8]),
             (1, vec![ids[1]]),
             (1, vec![ids[1]]),
             (0, vec![ids[0]; 2])
@@ -473,7 +522,9 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
     );
     // Even with its receiver alive, the slow chat gets evicted when its buffer fills.
     assert!(matches!(slow.try_recv(), Ok(Output::Text(_))));
-    assert!(slow.try_recv().is_err());
+    assert!(
+        matches!(slow.try_recv(), Ok(Output::Failed(e)) if e.contains("client output buffer full"))
+    );
     for (receiver, expected) in [(&mut survivor, "bbbbbb"), (&mut replacement, "dd")] {
         let mut text = String::new();
         loop {

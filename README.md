@@ -120,7 +120,10 @@ under memory pressure. Restarting the server clears the cache.
 `usage.prompt_tokens_details.cached_tokens` to get the tokens that needed
 prefill. Streaming clients can request these counts with
 `"stream_options": {"include_usage": true}`. The server also logs the three
-counts at admission, before generation starts.
+counts at admission, before generation starts. Chat responses include an
+`x-request-id` header. Inference failures are logged with that ID, the error
+chain, slot, and token counts, including errors after streaming has begun.
+A `prefill_complete` event reports elapsed milliseconds since slot admission.
 
 After loading the weights and warming the inference workspace, the server sizes
 the pool from available VRAM on CUDA or the recommended working set on Metal.
@@ -131,9 +134,10 @@ before granting growth that would leave every chat waiting. A request whose
 prompt and reply allowance cannot fit on their own receives HTTP 503.
 
 By default up to two active chats share the weights. The GPU worker advances
-each generating chat one token per round, then
-processes up to 32 prompt tokens for one chat. A chat running alone uses its
-model's native prefill batch. Another 16 requests can wait.
+each generating chat one token per round, then processes up to 32 prompt
+tokens while a reply is streaming. When every active chat is prefilling, the
+worker rotates through them using the model's native batch size. Another 16
+requests can wait.
 Use `--max-active`, `--context`, `--prefill-chunk`, and `--max-queued` to
 adjust these limits. Increasing active chats or context requires more GPU memory.
 When all active and waiting slots are occupied, the server returns HTTP 429.

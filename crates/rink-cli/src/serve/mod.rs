@@ -216,6 +216,49 @@ impl IntoResponse for ApiError {
 async fn complete(
     State(app): State<Arc<App>>,
     body: Result<Json<Request>, JsonRejection>,
+) -> Response {
+    let id = format!(
+        "chatcmpl-rink-{}-{}",
+        app.started,
+        app.next_id.fetch_add(1, Ordering::Relaxed)
+    );
+    let rejected_json = body.is_err();
+    let mut response = match complete_request(&app, &id, body).await {
+        Ok(response) => response,
+        Err(error) => {
+            // A JSON deserializer can quote submitted values in its error.
+            let message = if rejected_json {
+                "request body rejected"
+            } else {
+                &error.2
+            };
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"request_error", "request_id":id, "stage":"http_response",
+                    "status":error.0.as_u16(), "code":error.1, "error":message
+                })
+            );
+            error.into_response()
+        }
+    };
+    response
+        .headers_mut()
+        .insert("x-request-id", id.parse().unwrap());
+    response
+}
+
+fn log_error(id: &str, stage: &str, error: &str) {
+    eprintln!(
+        "{}",
+        json!({"event":"request_error","request_id":id,"stage":stage,"error":error})
+    );
+}
+
+async fn complete_request(
+    app: &App,
+    id: &str,
+    body: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = body.map_err(|e| {
         let status = match e.status() {
@@ -281,11 +324,12 @@ async fn complete(
             ),
         ));
     }
-    let (output, mut events) = mpsc::channel(64);
+    let (output, mut events) = mpsc::channel(65);
     let (admit, admitted) = oneshot::channel();
     app.jobs
         .try_send((
             Job {
+                id: id.to_owned(),
                 prompt,
                 header_tokens,
                 settings,
@@ -307,15 +351,11 @@ async fn complete(
                     error.to_string(),
                 )
             } else {
-                ApiError::internal(error)
+                ApiError::internal(format!("{error:#}"))
             }
         })?;
     let meta = Metadata {
-        id: format!(
-            "chatcmpl-rink-{}-{}",
-            app.started,
-            app.next_id.fetch_add(1, Ordering::Relaxed)
-        ),
+        id: id.to_owned(),
         model: app.name.clone(),
         created: now(),
         prompt_tokens,
@@ -421,7 +461,11 @@ fn stream_reply(meta: Metadata, events: mpsc::Receiver<Output>, usage: bool) -> 
                 values
             }
             Some(Output::Failed(error)) => vec![ApiError::internal(error).body()],
-            None => vec![ApiError::internal("inference output interrupted").body()],
+            None => {
+                let error = ApiError::internal("inference output interrupted");
+                log_error(&meta.id, "stream_delivery", &error.2);
+                vec![error.body()]
+            }
         };
         Some((values, None))
     });
