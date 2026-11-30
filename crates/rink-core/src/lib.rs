@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod checkpoint;
 mod kv_cache;
+pub mod paged_kv;
 pub use kv_cache::KvCachePrecision;
 
 pub use anyhow::{Error, Result, bail, ensure};

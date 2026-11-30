@@ -85,11 +85,19 @@ The default reply allowance is 16,384 tokens or the remaining context, whichever
 smaller. Images, tools, and sampling options beyond greedy decoding are outside
 the current server API.
 
-The default context is 262,144 tokens, the same as interactive chat. Each request
-reserves cache space for its formatted prompt plus its reply allowance. The
-worker releases that memory when the request completes or disconnects. Requests
-wait in arrival order when their combined caches would exceed Metal's recommended
-working set. A request that cannot fit even on its own receives HTTP 503.
+The default context is 262,144 tokens, the same as interactive chat. The model
+keeps a pool of full-attention keys and values in GPU memory. Each chat takes
+128-token pages as its history grows and returns them on completion or disconnect.
+Its output allowance counts toward its logical limit. Two chats can use
+interleaved pages in the same buffers. Local attention and recurrent state
+stay private to each chat.
+
+The server sizes the pool from Metal's recommended working set after loading the
+weights and warming the inference workspace. The startup line reports its size.
+Set `--kv-pool-tokens` to choose a size in tokens, rounded up to a whole page.
+When pages get scarce, the scheduler lets a chat finish and release its pages
+before granting growth that would leave every chat waiting. A request whose
+prompt and reply allowance cannot fit on their own receives HTTP 503.
 
 By default up to two active chats share the weights. The GPU worker advances
 each generating chat one token per round, then
@@ -115,7 +123,10 @@ Enter one message per line. Replies appear as the model generates them.
 
 Chat uses a 262,144-token context, a 16,384-token reply limit, and effort `0.9` by default.
 The reply limit includes reasoning tokens. The context limit covers the full conversation.
-The KV cache uses FP16. Conversation history stays in memory until reset or exit.
+Chat, generate, and bench use the same paged KV cache on both models. A single
+conversation draws consecutive pages from a pool sized for its configured
+context, so attention uses direct GPU addresses without a page-table lookup.
+`/reset` returns its pages for reuse. The default KV precision is FP16.
 Inkling prefill uses batches of up to 1,024 tokens. This targets about 30 GiB of Metal
 memory at 256K context. Use `--prefill-batch 128` to reduce memory use. See the
 [performance measurements](benchmarks/prefill-30g.md).

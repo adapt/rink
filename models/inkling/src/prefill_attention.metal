@@ -1,7 +1,7 @@
 // Full-attention prefill: four queries and three heads share each KV load. Retains the production 128-key partitions,
 // per-lane dot products, softmax reductions and ordered value sums.
 template<uint Q, uint H>
-void prefill_full_attention(device float* out,device const float* q,device const uchar* keys,device const uchar* values,device const float* new_keys,device const float* new_values,device const float* rel,device const float* profiles,constant Params& p,uint group,uint tid,uint lane,threadgroup float4* scores,threadgroup float4* maxima,threadgroup float4* totals) {
+void prefill_full_attention(device float* out,device const float* q,device const uchar* keys,device const uchar* values,device const float* new_keys,device const float* new_values,device const float* rel,device const float* profiles KV_PARAMETER,constant Params& p,uint group,uint tid,uint lane,threadgroup float4* scores,threadgroup float4* maxima,threadgroup float4* totals) {
     constexpr uint V=Q*H/4;
     uint parts=p.u[8],part=group%parts,head=(group/parts)%(p.u[0]/H),first=(group/(parts*(p.u[0]/H)))*Q;
     uint kh=head*H/(p.u[0]/p.u[1]),sg=tid/32,pos=p.u[3]+p.u[11]+first,start=part*128;
@@ -19,10 +19,11 @@ void prefill_full_attention(device float* out,device const float* q,device const
         }
         return;
     }
+    KV_PARTITION_BASE(start);
     for(uint j=sg;j<128;j+=8){
         float4 score[V];for(uint v=0;v<V;v++)score[v]=-INFINITY;
         if(j<length){
-            uint kp=start+j;bool fresh=kp>=p.u[3];uint offset=((fresh?kp-p.u[3]:kp)*p.u[1]+kh)*128;
+            uint kp=start+j;bool fresh=kp>=p.u[3];uint offset=((fresh?kp-p.u[3]:KV_CACHED_ROW(kp,j))*p.u[1]+kh)*128;
             float4 dot[V];for(uint v=0;v<V;v++)dot[v]=0;
             for(uint i=lane;i<128;i+=32){
                 float key=kv_read(keys,new_keys,offset+i,fresh,p.u[10]);
@@ -58,17 +59,17 @@ void prefill_full_attention(device float* out,device const float* q,device const
     if(tid<128){
         float4 sum[V];for(uint v=0;v<V;v++)sum[v]=0;uint j=0;
         for(;j+3<length;j+=4){
-            uint kp0=start+j+0;bool f0=kp0>=p.u[3];uint o0=((f0?kp0-p.u[3]:kp0)*p.u[1]+kh)*128+tid;float v0=kv_read(values,new_values,o0,f0,p.u[10]);
-            uint kp1=start+j+1;bool f1=kp1>=p.u[3];uint o1=((f1?kp1-p.u[3]:kp1)*p.u[1]+kh)*128+tid;float v1=kv_read(values,new_values,o1,f1,p.u[10]);
-            uint kp2=start+j+2;bool f2=kp2>=p.u[3];uint o2=((f2?kp2-p.u[3]:kp2)*p.u[1]+kh)*128+tid;float v2=kv_read(values,new_values,o2,f2,p.u[10]);
-            uint kp3=start+j+3;bool f3=kp3>=p.u[3];uint o3=((f3?kp3-p.u[3]:kp3)*p.u[1]+kh)*128+tid;float v3=kv_read(values,new_values,o3,f3,p.u[10]);
+            uint kp0=start+j+0;bool f0=kp0>=p.u[3];uint o0=((f0?kp0-p.u[3]:KV_CACHED_ROW(kp0,j+0))*p.u[1]+kh)*128+tid;float v0=kv_read(values,new_values,o0,f0,p.u[10]);
+            uint kp1=start+j+1;bool f1=kp1>=p.u[3];uint o1=((f1?kp1-p.u[3]:KV_CACHED_ROW(kp1,j+1))*p.u[1]+kh)*128+tid;float v1=kv_read(values,new_values,o1,f1,p.u[10]);
+            uint kp2=start+j+2;bool f2=kp2>=p.u[3];uint o2=((f2?kp2-p.u[3]:KV_CACHED_ROW(kp2,j+2))*p.u[1]+kh)*128+tid;float v2=kv_read(values,new_values,o2,f2,p.u[10]);
+            uint kp3=start+j+3;bool f3=kp3>=p.u[3];uint o3=((f3?kp3-p.u[3]:KV_CACHED_ROW(kp3,j+3))*p.u[1]+kh)*128+tid;float v3=kv_read(values,new_values,o3,f3,p.u[10]);
             for(uint v=0;v<V;v++){
                 if(all(count[v]==128)){sum[v]+=scores[(j+0)*V+v]*v0;sum[v]+=scores[(j+1)*V+v]*v1;sum[v]+=scores[(j+2)*V+v]*v2;sum[v]+=scores[(j+3)*V+v]*v3;}
                 else{sum[v]=select(sum[v],sum[v]+scores[(j+0)*V+v]*v0,uint4(j+0)<count[v]);sum[v]=select(sum[v],sum[v]+scores[(j+1)*V+v]*v1,uint4(j+1)<count[v]);sum[v]=select(sum[v],sum[v]+scores[(j+2)*V+v]*v2,uint4(j+2)<count[v]);sum[v]=select(sum[v],sum[v]+scores[(j+3)*V+v]*v3,uint4(j+3)<count[v]);}
             }
         }
         for(;j<length;j++){
-            uint kp=start+j;bool fresh=kp>=p.u[3];uint offset=((fresh?kp-p.u[3]:kp)*p.u[1]+kh)*128+tid;float value=kv_read(values,new_values,offset,fresh,p.u[10]);
+            uint kp=start+j;bool fresh=kp>=p.u[3];uint offset=((fresh?kp-p.u[3]:KV_CACHED_ROW(kp,j))*p.u[1]+kh)*128+tid;float value=kv_read(values,new_values,offset,fresh,p.u[10]);
             for(uint v=0;v<V;v++)sum[v]=select(sum[v],sum[v]+scores[j*V+v]*value,uint4(j)<count[v]);
         }
         for(uint v=0;v<V;v++)for(uint c=0;c<4;c++){uint u=v*4+c;if(first+u/H<p.u[9]){
@@ -77,9 +78,9 @@ void prefill_full_attention(device float* out,device const float* q,device const
     }
 }
 #define ATTENTION(NAME,Q,H) \
-kernel void NAME(device float* out [[buffer(0)]],device const float* q [[buffer(1)]],device const uchar* keys [[buffer(2)]],device const uchar* values [[buffer(3)]],device const float* new_keys [[buffer(4)]],device const float* new_values [[buffer(5)]],device const float* rel [[buffer(6)]],device const float* profiles [[buffer(7)]],constant Params& p [[buffer(15)]],uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
+kernel void NAME(device float* out [[buffer(0)]],device const float* q [[buffer(1)]],device const uchar* keys [[buffer(2)]],device const uchar* values [[buffer(3)]],device const float* new_keys [[buffer(4)]],device const float* new_values [[buffer(5)]],device const float* rel [[buffer(6)]],device const float* profiles [[buffer(7)]] KV_TABLE(8),constant Params& p [[buffer(15)]],uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float4 scores[128*Q*H/4],maxima[Q*H],totals[Q*H]; \
-    prefill_full_attention<Q,H>(out,q,keys,values,new_keys,new_values,rel,profiles,p,group,tid,lane,scores,maxima,totals); \
+    prefill_full_attention<Q,H>(out,q,keys,values,new_keys,new_values,rel,profiles KV_ARGUMENT,p,group,tid,lane,scores,maxima,totals); \
 }
 ATTENTION(attention_partition_queries4_heads3,4,3)
 #undef ATTENTION

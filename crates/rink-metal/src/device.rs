@@ -88,6 +88,9 @@ impl Metal {
     pub fn recommended_memory(&self) -> u64 {
         self.device.recommended_max_working_set_size()
     }
+    pub fn max_buffer_bytes(&self) -> usize {
+        self.device.max_buffer_length() as usize
+    }
     /// Current Metal allocations, including resources retained by pending commands.
     pub fn allocated_memory(&self) -> u64 {
         self.device.current_allocated_size()

@@ -43,9 +43,7 @@ pub mod loaded {
             kv: KvCachePrecision,
             batch: Option<usize>,
         ) -> Result<Self> {
-            let mut model = Self::load_for_serving(device, directory, context, kv, batch)?;
-            model.reserve_slot(0, context)?;
-            Ok(model)
+            Self::open(device, directory, context, kv, batch, false)
         }
         pub fn load_for_serving(
             device: Metal,
@@ -54,10 +52,24 @@ pub mod loaded {
             kv: KvCachePrecision,
             batch: Option<usize>,
         ) -> Result<Self> {
+            Self::open(device, directory, context, kv, batch, true)
+        }
+        fn open(
+            device: Metal,
+            directory: &Path,
+            context: usize,
+            kv: KvCachePrecision,
+            batch: Option<usize>,
+            serving: bool,
+        ) -> Result<Self> {
             match Kind::detect(directory)? {
                 Kind::Inkling => {
-                    let mut m =
-                        rink_inkling::Inkling::load_for_serving(device, directory, context, kv)?;
+                    let load = if serving {
+                        rink_inkling::Inkling::load_for_serving
+                    } else {
+                        rink_inkling::Inkling::load_with_kv_cache
+                    };
+                    let mut m = load(device, directory, context, kv)?;
                     if let Some(n) = batch {
                         m.set_prefill_batch_limit(n)?;
                     }
@@ -65,14 +77,17 @@ pub mod loaded {
                 }
                 Kind::Bonsai => {
                     crate::bonsai::validate(kv, batch)?;
-                    Ok(Self::Bonsai(Box::new(
-                        rink_bonsai::Bonsai::load_for_serving(
-                            device,
-                            directory,
-                            context,
-                            batch.unwrap_or(rink_bonsai::DEFAULT_PREFILL_BATCH),
-                        )?,
-                    )))
+                    let load = if serving {
+                        rink_bonsai::Bonsai::load_for_serving
+                    } else {
+                        rink_bonsai::Bonsai::load_with_prefill_batch
+                    };
+                    Ok(Self::Bonsai(Box::new(load(
+                        device,
+                        directory,
+                        context,
+                        batch.unwrap_or(rink_bonsai::DEFAULT_PREFILL_BATCH),
+                    )?)))
                 }
             }
         }
@@ -90,6 +105,63 @@ pub mod loaded {
         }
         pub fn device_name(&self) -> &str {
             self.accelerator().name()
+        }
+        fn kv_layout(&self) -> rink_core::paged_kv::Layout {
+            match self {
+                Self::Inkling(m) => m.kv_layout(),
+                Self::Bonsai(m) => m.kv_layout(),
+            }
+        }
+        fn cache_bytes(&self, tokens: usize) -> Result<usize> {
+            match self {
+                Self::Inkling(m) => m.cache_bytes(tokens),
+                Self::Bonsai(m) => m.config().text_config.cache_bytes(tokens),
+            }
+        }
+        pub fn enable_kv_pool(
+            &mut self,
+            context: usize,
+            slots: usize,
+            requested: Option<usize>,
+        ) -> Result<usize> {
+            use rink_core::paged_kv::PAGE_TOKENS;
+            let layout = self.kv_layout();
+            let row = layout.bytes_per_token();
+            if row == 0 {
+                return Ok(0);
+            }
+            let device = self.accelerator();
+            let available = device
+                .recommended_memory()
+                .saturating_sub(device.allocated_memory()) as usize;
+            let private = self.cache_bytes(context)? - row * context;
+            // Leave room for Metal allocation rounding, page tables, and changes
+            // in shared workspace size as prompt shapes change.
+            let bytes = available
+                .saturating_sub(available / 20)
+                .saturating_sub(private.saturating_mul(slots));
+            let slab_limit = layout.max_tokens(device.max_buffer_bytes());
+            let max_pages = (bytes / row).min(slab_limit) / PAGE_TOKENS;
+            let pages = match requested {
+                Some(tokens) => {
+                    anyhow::ensure!(
+                        tokens > 0 && tokens.div_ceil(PAGE_TOKENS) <= max_pages,
+                        "requested KV pool exceeds the available {} tokens",
+                        max_pages * PAGE_TOKENS
+                    );
+                    tokens.div_ceil(PAGE_TOKENS)
+                }
+                None => max_pages.min(context.div_ceil(PAGE_TOKENS).saturating_mul(slots)),
+            };
+            anyhow::ensure!(
+                pages > 0,
+                "insufficient memory for a KV pool and {slots} active chats"
+            );
+            match self {
+                Self::Inkling(m) => m.enable_paging(pages, slots)?,
+                Self::Bonsai(m) => m.enable_paging(pages, slots)?,
+            }
+            Ok(pages * PAGE_TOKENS)
         }
         pub fn prefill_batch_limit(&self) -> usize {
             match self {
@@ -160,10 +232,21 @@ pub mod loaded {
     }
     impl MultiSequenceModel for Model {
         fn reserve_slot(&mut self, slot: usize, capacity: usize) -> Result<()> {
-            let needed = match self {
-                Self::Inkling(m) => m.cache_bytes(capacity)?,
-                Self::Bonsai(m) => m.config().text_config.cache_bytes(capacity)?,
-            } as u64;
+            let mut needed = self.cache_bytes(capacity)? as u64;
+            let pool = match self {
+                Self::Inkling(m) => m.paged_capacity(),
+                Self::Bonsai(m) => m.paged_capacity(),
+            };
+            if let Some(total) = pool {
+                anyhow::ensure!(
+                    capacity <= total,
+                    rink_core::InsufficientMemory(format!(
+                        "the request's {capacity}-token budget exceeds the {total}-token KV pool"
+                    ))
+                );
+                needed -= (self.kv_layout().bytes_per_token() * capacity) as u64;
+                needed += (capacity.div_ceil(rink_core::paged_kv::PAGE_TOKENS) * 4) as u64;
+            }
             let device = self.accelerator();
             let available = device
                 .recommended_memory()
@@ -217,6 +300,113 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn fixture_model(
+        architecture: &str,
+        context: usize,
+        precision: rink_core::KvCachePrecision,
+    ) -> loaded::Model {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../models/{architecture}/tests/fixtures/tiny"));
+        let directory = tempfile::tempdir().unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
+        let field = if architecture == "inkling" {
+            "model_max_length"
+        } else {
+            "max_position_embeddings"
+        };
+        config["text_config"][field] = context.into();
+        std::fs::write(directory.path().join("config.json"), config.to_string()).unwrap();
+        std::fs::copy(
+            source.join("model.safetensors"),
+            directory.path().join("model.safetensors"),
+        )
+        .unwrap();
+        loaded::Model::load_for_serving(
+            rink_metal::Metal::new().unwrap(),
+            directory.path(),
+            context,
+            precision,
+            Some(32),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a Metal GPU"]
+    fn bonsai_long_attention_spans_disjoint_pages_in_one_tile() {
+        use rink_core::{AutoregressiveModel, MultiSequenceModel};
+        let mut model = fixture_model("bonsai", 4224, rink_core::KvCachePrecision::F16);
+        let tokens: Vec<_> = (0..4096).map(|n| 1 + (n * 5) % 13).collect();
+        model.reserve_slot(0, 4224).unwrap();
+        model.prefill_prefix(&tokens[..128]).unwrap();
+        model.prefill_prefix(&tokens[128..]).unwrap();
+        let expected = model.prefill(&[1, 2, 3, 4]).unwrap();
+        model.release_slot(0);
+        model.enable_kv_pool(4224, 2, Some(4352)).unwrap();
+        model.reserve_slot(0, 4224).unwrap();
+        model.prefill_prefix(&tokens[..128]).unwrap();
+        model.reserve_slot(1, 128).unwrap();
+        model.select_slot(1).unwrap();
+        model.prefill_prefix(&[12, 10, 8]).unwrap();
+        model.select_slot(0).unwrap();
+        model.prefill_prefix(&tokens[128..]).unwrap();
+        assert_eq!(model.prefill(&[1, 2, 3, 4]).unwrap(), expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a Metal GPU"]
+    fn fragmented_pages_match_contiguous_logits_and_retry_without_losing_state() {
+        use rink_core::KvCachePrecision::{F16, F32};
+        use rink_core::{AutoregressiveModel, MultiSequenceModel, paged_kv::PagesBusy};
+        for (architecture, precision) in [("inkling", F16), ("inkling", F32), ("bonsai", F16)] {
+            let mut model = fixture_model(architecture, 512, precision);
+            let a: Vec<_> = (0..128).map(|n| 1 + n % 12).collect();
+            let b: Vec<_> = (0..128).map(|n| 1 + (n * 5) % 13).collect();
+            model.reserve_slot(0, 256).unwrap();
+            let mut expected = Vec::new();
+            for prefix in [&a, &b] {
+                model.reset().unwrap();
+                model.prefill_prefix(prefix).unwrap();
+                expected.push((
+                    model.step(5).unwrap(),
+                    model.prefill(&[2, 3, 4, 5]).unwrap(),
+                ));
+            }
+            model.release_slot(0);
+
+            // Four pages of declared demand share three physical pages.
+            model.enable_kv_pool(512, 2, Some(384)).unwrap();
+            for (slot, prefix) in [&a, &b].into_iter().enumerate() {
+                model.reserve_slot(slot, 256).unwrap();
+                model.select_slot(slot).unwrap();
+                model.prefill_prefix(prefix).unwrap();
+            }
+            model.select_slot(0).unwrap();
+            assert_eq!(model.step(5).unwrap(), expected[0].0);
+            model.select_slot(1).unwrap();
+            assert!(model.step(5).unwrap_err().is::<PagesBusy>());
+            assert_eq!(model.position(), 128);
+            model.select_slot(0).unwrap();
+            assert_eq!(model.prefill(&[2, 3, 4, 5]).unwrap(), expected[0].1);
+            model.release_slot(0);
+            model.select_slot(1).unwrap();
+            assert_eq!(model.step(5).unwrap(), expected[1].0);
+            // A new chat reuses the other physical page while B is still resident.
+            model.reserve_slot(0, 128).unwrap();
+            model.select_slot(0).unwrap();
+            model.prefill_prefix(&a).unwrap();
+            model.select_slot(1).unwrap();
+            assert_eq!(model.prefill(&[2, 3, 4, 5]).unwrap(), expected[1].1);
+            model.reset().unwrap();
+            model.prefill_prefix(&b).unwrap();
+            assert_eq!(model.step(5).unwrap(), expected[1].0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires a Metal GPU"]
     fn interleaving_and_reusing_slots_preserves_every_logit() {
@@ -225,7 +415,7 @@ mod tests {
         for architecture in ["inkling", "bonsai"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../models/{architecture}/tests/fixtures/tiny"));
-            let mut model = Model::load(
+            let mut model = Model::load_for_serving(
                 rink_metal::Metal::new().unwrap(),
                 &path,
                 16,
@@ -233,6 +423,8 @@ mod tests {
                 Some(32),
             )
             .unwrap();
+            model.enable_kv_pool(16, 2, None).unwrap();
+            model.reserve_slot(0, 16).unwrap();
             let baseline = |model: &mut Model, prefix: &[u32], last: u32| {
                 model.reset().unwrap();
                 model.prefill_prefix(prefix).unwrap();

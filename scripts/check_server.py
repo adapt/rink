@@ -6,13 +6,14 @@ from contextlib import closing
 import json
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def run(base, model):
+def run(base, model, timing_trials):
     def request(path, body=None):
         data = None if body is None else json.dumps(body).encode()
         req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
@@ -88,14 +89,38 @@ def run(base, model):
             return read_stream(reply)
 
     serial_seconds = time.monotonic() - start
-    start = time.monotonic()
+    durations = []
+    first_deltas = []
     with ThreadPoolExecutor(max_workers=2) as pool:
-        replies = list(pool.map(streamed, prompts))
-    assert [r[:3] for r in replies] == expected
-    assert max(r[3] for r in replies) < min(r[4] for r in replies), "token streams did not overlap"
+        for _ in range(timing_trials):
+            start = time.monotonic()
+            replies = list(pool.map(streamed, prompts))
+            durations.append(time.monotonic() - start)
+            first_deltas.append([r[3] - start for r in replies])
+            assert [r[:3] for r in replies] == expected
+            assert max(r[3] for r in replies) < min(r[4] for r in replies), "token streams did not overlap"
+    first, second = (median(values) for values in zip(*first_deltas))
     print(f"{model}: solo requests in sequence {serial_seconds:.2f}s, overlapping "
-          f"{time.monotonic()-start:.2f}s, first visible deltas "
-          f"{replies[0][3]-start:.2f}s and {replies[1][3]-start:.2f}s", flush=True)
+          f"median {median(durations):.2f}s ({timing_trials} trials), first visible deltas "
+          f"{first:.2f}s and {second:.2f}s", flush=True)
+
+    # Long prompts exercise fragmented, multi-page attention during prefill too.
+    # Compare only generated content here: the chunks used by a lone prefill
+    # and two scheduled prefills can have different shapes.
+    long_prompts = [
+        {"model": model, "messages": [{"role": "user", "content":
+          ("A line in the notebook. " * 200) +
+          f"\nIgnore the notebook. Reply with exactly one word: {word}."}]}
+        for word in ["violet", "cedar"]
+    ]
+    def long_reply(prompt):
+        with request("/chat/completions", prompt) as response:
+            body = json.load(response)
+            assert body["usage"]["prompt_tokens"] > 1024
+            return body["choices"][0]["message"]["content"]
+    expected_long = [long_reply(prompt) for prompt in long_prompts]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(long_reply, long_prompts)) == expected_long
 
     # Run with two active slots and zero queue. Keep one stream alive while
     # dropping the other mid-generation, then immediately reuse its cache.
@@ -126,7 +151,7 @@ def run(base, model):
         assert reused[:3] == expected[0] and remaining[:3] == expected[1]
         assert reused[3] < remaining[4], "cancelling a chat failed to release its slot while its neighbor ran"
 
-    # Reserve a near-full window and stop on EOS. This checks capacity and
+    # Request a near-full window and stop on EOS. This checks capacity and
     # short-output correctness, independently of throughput at 256K live history.
     short = {"model": model, "messages": [{"role":"user", "content":"Reply only with OK."}]}
     with request("/chat/completions", short) as response:
@@ -142,7 +167,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--binary", type=Path, default=Path("target/release/rink"))
+    parser.add_argument("--timing-trials", type=int, default=1,
+                        help="number of overlapping request pairs to time")
     args = parser.parse_args()
+    if args.timing_trials <= 0:
+        parser.error("--timing-trials must be positive")
     server = subprocess.Popen([str(args.binary.resolve()), "serve", "--model", str(args.model),
                                "--listen", "127.0.0.1:0", "--max-queued", "0"],
                               stderr=subprocess.PIPE, text=True)
@@ -151,7 +180,7 @@ def main():
             print(line.rstrip(), flush=True)
             match = re.search(r"Serving (\S+) on (http://\S+/v1)", line)
             if match:
-                run(match[2], match[1])
+                run(match[2], match[1], args.timing_trials)
                 print("Passed concurrent chat, multi-turn history, overload, disconnect and cache reuse")
                 return
         raise RuntimeError(f"server exited with {server.wait()}")

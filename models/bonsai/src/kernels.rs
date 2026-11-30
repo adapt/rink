@@ -14,6 +14,16 @@ pub const SOURCE: KernelSource<'static> = KernelSource {
     subgroup_size: Some(32),
 };
 
+const PAGED_SOURCE: KernelSource<'static> = KernelSource {
+    name: "bonsai-paged-kv",
+    metal: Some(concat!(
+        "#define RINK_PAGED_KV 1\n",
+        include_str!("kernels.metal")
+    )),
+    cuda: None,
+    subgroup_size: Some(32),
+};
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct Params {
@@ -31,9 +41,19 @@ impl Params {
     }
 }
 pub struct Kernels<A: Accelerator> {
+    paged: BTreeMap<&'static str, A::Kernel>,
     entries: BTreeMap<&'static str, A::Kernel>,
 }
 impl<A: Accelerator> Kernels<A> {
+    pub(crate) fn enable_paging(&mut self, device: &mut A) -> Result<()> {
+        for name in ["cache_write", "attention_part"] {
+            if !self.paged.contains_key(name) {
+                self.paged
+                    .insert(name, device.compile(&PAGED_SOURCE, name)?);
+            }
+        }
+        Ok(())
+    }
     pub fn compile(device: &mut A) -> Result<Self> {
         let mut entries = BTreeMap::new();
         for name in [
@@ -72,7 +92,10 @@ impl<A: Accelerator> Kernels<A> {
         ] {
             entries.insert(name, device.compile(&SOURCE, name)?);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            paged: Default::default(),
+        })
     }
     /// # Safety
     /// Dimensions, buffers, and dispatch geometry must satisfy the shader ABI.
@@ -85,13 +108,34 @@ impl<A: Accelerator> Kernels<A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
+        // SAFETY: identical kernel ABI, using contiguous KV storage.
+        unsafe { self.run_with_pages(device, name, buffers, None, p, threads, group) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn run_with_pages(
+        &self,
+        device: &mut A,
+        name: &str,
+        buffers: &[&A::Buffer],
+        pages: Option<&A::Buffer>,
+        p: Params,
+        threads: usize,
+        group: usize,
+    ) -> Result<()> {
         assert!(buffers.len() <= 15);
         let mut args = std::array::from_fn::<_, 16, _>(|_| Argument::Skip);
         for (arg, b) in args.iter_mut().zip(buffers) {
             *arg = Argument::Buffer(*b);
         }
+        let kernel = if let Some(table) = pages {
+            assert!(buffers.len() < 15);
+            args[buffers.len()] = Argument::Buffer(table);
+            &self.paged[name]
+        } else {
+            &self.entries[name]
+        };
         args[15] = Argument::Bytes(bytemuck::bytes_of(&p));
         // SAFETY: the caller supplies the validated model-owned ABI.
-        unsafe { device.dispatch(&self.entries[name], &args, threads, group) }
+        unsafe { device.dispatch(kernel, &args, threads, group) }
     }
 }

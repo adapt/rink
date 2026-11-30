@@ -4,6 +4,34 @@ use rink_metal::Metal;
 
 #[test]
 #[ignore = "requires a Metal GPU"]
+fn page_grants_preserve_a_completion_order_and_restore_direct_addressing() {
+    use rink_core::paged_kv::{PAGE_TOKENS, PagePool, PagesBusy};
+    let mut device = Metal::new().unwrap();
+    let layout = rink_core::paged_kv::Layout::new(vec![2], rink_core::KvCachePrecision::F16);
+    let mut pool = PagePool::new(&mut device, &layout, 3).unwrap();
+    for slot in 0..2 {
+        pool.open(slot, 3 * PAGE_TOKENS).unwrap();
+    }
+    pool.grow(&mut device, 0, 1).unwrap();
+    // Two pages remain free. Giving one to B would strand both full-window chats.
+    assert!(pool.grow(&mut device, 1, 1).unwrap_err().is::<PagesBusy>());
+    pool.grow(&mut device, 0, 3 * PAGE_TOKENS).unwrap();
+    assert!(pool.table(0).is_none());
+    pool.release(0);
+    pool.grow(&mut device, 1, PAGE_TOKENS).unwrap();
+    pool.open(0, PAGE_TOKENS).unwrap();
+    pool.grow(&mut device, 0, 1).unwrap();
+    pool.grow(&mut device, 1, PAGE_TOKENS + 1).unwrap();
+    let ids = device.read_prefix(pool.table(1).unwrap(), 8).unwrap();
+    assert_eq!(ids, [0, 0, 0, 0, 2, 0, 0, 0]);
+    pool.reset(1);
+    pool.release(0);
+    pool.grow(&mut device, 1, 3 * PAGE_TOKENS).unwrap();
+    assert!(pool.table(1).is_none());
+}
+
+#[test]
+#[ignore = "requires a Metal GPU"]
 fn views_bound_host_io_and_preserve_order_and_other_regions() {
     use rink_core::Buffer;
     let mut device = Metal::new().unwrap();

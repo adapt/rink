@@ -45,9 +45,9 @@ impl Active<'_> {
         } else {
             let end = (self.offset + chunk).min(self.job.prompt.len());
             let part = &self.job.prompt[self.offset..end];
-            self.offset = end;
             if end < self.job.prompt.len() {
                 model.prefill_prefix(part)?;
+                self.offset = end;
                 return Ok(false);
             }
             model.prefill_greedy(part)?
@@ -88,6 +88,7 @@ fn advance_slot(
     match chat.advance(model, slot, chunk, codec) {
         Ok(false) => return false,
         Ok(true) => {}
+        Err(error) if error.is::<rink_core::paged_kv::PagesBusy>() => return false,
         Err(error) => {
             let _ = chat
                 .job

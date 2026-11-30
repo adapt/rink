@@ -11,6 +11,7 @@ use crate::{
     workspace::{Arena, Pool},
 };
 use anyhow::{Context, Result, bail, ensure};
+use rink_core::paged_kv::{Layout, PAGE_TOKENS, PagePool};
 use rink_core::{Accelerator, AutoregressiveModel, Buffer, MultiSequenceModel};
 use safetensors::Dtype;
 use std::sync::Arc;
@@ -135,6 +136,7 @@ pub struct Inkling<A: Accelerator> {
     weights: HashMap<String, Weight<A::Buffer>>,
     experts: Vec<ExpertPair<A::Buffer>>,
     sequences: Vec<Sequence<A::Buffer>>,
+    page_pool: Option<PagePool<A::Buffer>>,
     active: usize,
     kv_cache: KvCachePrecision,
     attention_workspace: Option<A::Buffer>,
@@ -160,6 +162,7 @@ impl<A: Accelerator> Inkling<A> {
         kv_cache: KvCachePrecision,
     ) -> Result<Self> {
         let mut model = Self::load_for_serving(device, directory, capacity, kv_cache)?;
+        model.enable_paging(capacity.div_ceil(PAGE_TOKENS), 1)?;
         model.reserve_slot(0, capacity)?;
         Ok(model)
     }
@@ -225,6 +228,7 @@ impl<A: Accelerator> Inkling<A> {
             weights,
             experts,
             sequences: vec![Sequence::vacant()],
+            page_pool: None,
             active: 0,
             kv_cache,
             attention_workspace: None,
@@ -240,6 +244,38 @@ impl<A: Accelerator> Inkling<A> {
         };
         model.device.synchronize()?;
         Ok(model)
+    }
+    pub fn kv_layout(&self) -> Layout {
+        let widths = self
+            .schedule
+            .iter()
+            .map(|v| {
+                if self.text.is_local(v.layer) {
+                    return 0;
+                }
+                let (_, heads, dim) = self.text.attention_shape(v.layer);
+                heads * dim
+            })
+            .collect();
+        Layout::new(widths, self.kv_cache)
+    }
+    pub fn enable_paging(&mut self, pages: usize, slots: usize) -> Result<()> {
+        ensure!(
+            self.page_pool.is_none() && self.sequences.iter().all(|s| s.capacity == 0),
+            "enable paging on an idle model"
+        );
+        let layout = self.kv_layout();
+        if layout.bytes_per_token() == 0 {
+            return Ok(());
+        }
+        if slots > 1 {
+            self.kernels.enable_paging(&mut self.device)?;
+        }
+        self.page_pool = Some(PagePool::new(&mut self.device, &layout, pages)?);
+        Ok(())
+    }
+    pub fn paged_capacity(&self) -> Option<usize> {
+        self.page_pool.as_ref().map(PagePool::capacity)
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -349,12 +385,26 @@ impl<A: Accelerator> Inkling<A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
+        self.run_kv(None, name, buffers, ints, floats, threads, group)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_kv(
+        &mut self,
+        table: Option<&A::Buffer>,
+        name: &str,
+        buffers: &[&A::Buffer],
+        ints: &[usize],
+        floats: &[f32],
+        threads: usize,
+        group: usize,
+    ) -> Result<()> {
         // SAFETY: each call site follows the ABI in kernels.metal, with owned device buffers.
         unsafe {
-            self.kernels.run(
+            self.kernels.run_with_pages(
                 &mut self.device,
                 name,
                 buffers,
+                table,
                 Params::new(ints, floats),
                 threads,
                 group,
@@ -806,6 +856,12 @@ impl<A: Accelerator> Inkling<A> {
             c.rel_l2_clip_threshold,
             !local,
         )?;
+        let table = self
+            .page_pool
+            .as_ref()
+            .filter(|_| !local)
+            .and_then(|p| p.table(self.active))
+            .cloned();
         let cache = &self.sequences[self.active].caches[visit.cache];
         let (keys, values, capacity) = (cache.keys.clone(), cache.values.clone(), cache.capacity);
         let n = (self.position() + self.batch).min(capacity);
@@ -879,7 +935,8 @@ impl<A: Accelerator> Inkling<A> {
             let count = query_batch.min(self.batch - offset);
             geometry[9] = count;
             geometry[11] = offset;
-            self.run(
+            self.run_kv(
+                table.as_ref(),
                 partition_kernel,
                 &[&partials, &q, &keys, &values, &k, &v, &r, &profiles],
                 &geometry,
@@ -898,7 +955,8 @@ impl<A: Accelerator> Inkling<A> {
         }
         // All groups must consume the original ring before any fresh KV is
         // written. Their outputs stay in the full-batch gated buffer above.
-        self.run(
+        self.run_kv(
+            table.as_ref(),
             "cache_write",
             &[&keys, &values, &k, &v],
             &[
@@ -1423,7 +1481,7 @@ impl<A: Accelerator> Inkling<A> {
         );
         Ok(token)
     }
-    fn validate_tokens(&self, tokens: &[u32]) -> Result<()> {
+    fn prepare_tokens(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!(
             !self.sequences[self.active].failed,
             "session failed; reset before reuse"
@@ -1440,6 +1498,10 @@ impl<A: Accelerator> Inkling<A> {
                 .all(|&t| (t as usize) < self.config.text_config.unpadded_vocab_size),
             "token outside vocabulary"
         );
+        let end = self.position() + tokens.len();
+        if let Some(pool) = &mut self.page_pool {
+            pool.grow(&mut self.device, self.active, end)?;
+        }
         Ok(())
     }
     fn prefill_hidden(
@@ -1447,7 +1509,7 @@ impl<A: Accelerator> Inkling<A> {
         tokens: &[u32],
         progress: &mut dyn FnMut(PrefillProgress),
     ) -> Result<A::Buffer> {
-        self.validate_tokens(tokens)?;
+        self.prepare_tokens(tokens)?;
         self.sequences[self.active].failed = true;
         self.attention_workspace(attention_elements(
             &self.config.text_config,
@@ -1484,7 +1546,6 @@ impl<A: Accelerator> Inkling<A> {
         image: &Image,
         progress: &mut dyn FnMut(PrefillProgress),
     ) -> Result<A::Buffer> {
-        self.validate_tokens(tokens)?;
         self.config
             .vision_config
             .as_ref()
@@ -1504,6 +1565,7 @@ impl<A: Accelerator> Inkling<A> {
                 && !tokens[end..].contains(&self.config.image_token_id),
             "prompt must contain one contiguous image placeholder per image tile"
         );
+        self.prepare_tokens(tokens)?;
         self.sequences[self.active].failed = true;
         self.device.synchronize()?;
         self.release_workspaces();
@@ -1613,6 +1675,9 @@ impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
                 && self.sequences.get(slot).is_none_or(|s| s.capacity == 0),
             "sequence slot is occupied or out of range"
         );
+        if self.page_pool.is_some() && self.sequences.iter().any(|s| s.capacity > 0) {
+            self.kernels.enable_paging(&mut self.device)?;
+        }
         let c = self.text.clone();
         let mut caches = Vec::new();
         for visit in self.schedule.clone().iter().copied() {
@@ -1632,14 +1697,28 @@ impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
                 .context("KV cache size overflow")?;
             // SAFETY: attention reads only previous positions committed by
             // cache_write; current positions come from the fresh K/V tensors.
-            let keys = unsafe { self.device.allocate_uninitialized(bytes)? };
-            let values = unsafe { self.device.allocate_uninitialized(bytes)? };
+            let (keys, values) = match self
+                .page_pool
+                .as_ref()
+                .and_then(|p| unsafe { p.layer(visit.cache) })
+            {
+                Some(pair) => pair.clone(),
+                None => unsafe {
+                    (
+                        self.device.allocate_uninitialized(bytes)?,
+                        self.device.allocate_uninitialized(bytes)?,
+                    )
+                },
+            };
             caches.push(Cache {
                 keys,
                 values,
                 conv,
                 capacity,
             });
+        }
+        if let Some(pool) = &mut self.page_pool {
+            pool.open(slot, requested)?;
         }
         let sequence = Sequence {
             caches,
@@ -1656,6 +1735,9 @@ impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
     }
 
     fn release_slot(&mut self, slot: usize) {
+        if let Some(pool) = &mut self.page_pool {
+            pool.release(slot);
+        }
         if let Some(seq) = self.sequences.get_mut(slot) {
             *seq = Sequence::vacant();
         }
@@ -1693,12 +1775,15 @@ impl<A: Accelerator> AutoregressiveModel for Inkling<A> {
         // zero every visible KV entry and convolution tap is written before use;
         // old allocations can be retained without clearing their contents.
         self.scratch.reset();
+        if let Some(pool) = &mut self.page_pool {
+            pool.reset(self.active);
+        }
         self.sequences[self.active].position = 0;
         self.sequences[self.active].failed = false;
         Ok(())
     }
     fn step(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.validate_tokens(&[token])?;
+        self.prepare_tokens(&[token])?;
         self.sequences[self.active].failed = true;
         let hidden = self.hidden(&[token])?;
         let result = self.logits(&hidden)?;
@@ -1707,7 +1792,7 @@ impl<A: Accelerator> AutoregressiveModel for Inkling<A> {
         Ok(result)
     }
     fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        self.validate_tokens(&[token])?;
+        self.prepare_tokens(&[token])?;
         self.sequences[self.active].failed = true;
         let hidden = self.hidden(&[token])?;
         let result = self.select(&hidden)?;

@@ -1092,6 +1092,7 @@ dependencies = [
  "rink-tools",
  "serde",
  "serde_json",
+ "tempfile",
  "tokenizers",
  "tokio",
 ]

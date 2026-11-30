@@ -37,6 +37,7 @@ struct App {
     name: String,
     codec: Arc<Codec>,
     context: usize,
+    pool_tokens: usize,
     jobs: mpsc::Sender<Submission>,
     capacity: Arc<Semaphore>,
     next_id: AtomicU64,
@@ -57,6 +58,7 @@ pub fn run(
     slots: usize,
     queued: usize,
     chunk: usize,
+    kv_pool_tokens: Option<usize>,
 ) -> Result<()> {
     let directory = path
         .canonicalize()
@@ -81,11 +83,13 @@ pub fn run(
     model.reserve_slot(0, warmup)?;
     model.prefill_greedy(&vec![0; warmup])?;
     model.release_slot(0);
+    let pool_tokens = model.enable_kv_pool(context, slots, kv_pool_tokens)?;
     let (send, jobs) = mpsc::channel(slots + queued);
     let app = Arc::new(App {
         name: name.clone(),
         codec: codec.clone(),
         context,
+        pool_tokens,
         jobs: send,
         capacity: Arc::new(Semaphore::new(slots + queued)),
         next_id: AtomicU64::new(1),
@@ -104,7 +108,7 @@ pub fn run(
     let listener = TcpListener::bind(listen)?;
     listener.set_nonblocking(true)?;
     eprintln!(
-        "Serving {name} on http://{}/v1 ({slots} active chats, {context} tokens each)",
+        "Serving {name} on http://{}/v1 ({slots} active chats, {context} tokens per chat, {pool_tokens} shared KV tokens)",
         listener.local_addr()?
     );
     let http = std::thread::spawn(move || {
@@ -235,6 +239,17 @@ async fn complete(
         return Err(ApiError::invalid(format!(
             "prompt uses {prompt_tokens} tokens; reply must fit in the remaining {available} tokens"
         )));
+    }
+    let budget = prompt_tokens + limit;
+    if app.pool_tokens > 0 && budget > app.pool_tokens {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "insufficient_memory",
+            format!(
+                "The request allows {budget} tokens and the GPU KV pool holds {}",
+                app.pool_tokens
+            ),
+        ));
     }
     let (output, mut events) = mpsc::channel(64);
     let (admit, admitted) = oneshot::channel();

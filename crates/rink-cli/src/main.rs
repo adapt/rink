@@ -149,6 +149,9 @@ enum Command {
         /// Number of additional requests that can wait for a slot.
         #[arg(long, default_value_t = 16)]
         max_queued: u16,
+        /// Total tokens in the shared GPU KV pool (automatically sized by default).
+        #[arg(long)]
+        kv_pool_tokens: Option<usize>,
         /// Maximum prompt tokens per round while multiple chats are active.
         #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
         prefill_chunk: u16,
@@ -322,6 +325,7 @@ fn main() -> Result<()> {
             context,
             max_active,
             max_queued,
+            kv_pool_tokens,
             prefill_chunk,
         } => {
             ensure!(
@@ -337,11 +341,19 @@ fn main() -> Result<()> {
                     max_active.into(),
                     max_queued.into(),
                     prefill_chunk.into(),
+                    kv_pool_tokens,
                 )
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (model, listen, max_active, max_queued, prefill_chunk);
+                let _ = (
+                    model,
+                    listen,
+                    max_active,
+                    max_queued,
+                    prefill_chunk,
+                    kv_pool_tokens,
+                );
                 anyhow::bail!("serving requires macOS with Metal")
             }
         }

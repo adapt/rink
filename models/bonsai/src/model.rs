@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
+use rink_core::paged_kv::{Layout, PAGE_TOKENS, PagePool};
 use rink_core::{
     Accelerator, AutoregressiveModel, Buffer, MultiSequenceModel, checkpoint::Checkpoint,
 };
@@ -180,6 +181,7 @@ pub struct Bonsai<A: Accelerator> {
     capacity: usize,
     prefill_batch_limit: usize,
     sequences: Vec<Sequence<A::Buffer>>,
+    page_pool: Option<PagePool<A::Buffer>>,
     active: usize,
 }
 
@@ -288,6 +290,7 @@ impl<A: Accelerator> Bonsai<A> {
         batch: usize,
     ) -> Result<Self> {
         let mut model = Self::load_for_serving(device, directory, capacity, batch)?;
+        model.enable_paging(capacity.div_ceil(PAGE_TOKENS), 1)?;
         model.reserve_slot(0, capacity)?;
         Ok(model)
     }
@@ -497,8 +500,40 @@ impl<A: Accelerator> Bonsai<A> {
             capacity,
             prefill_batch_limit,
             sequences: vec![Sequence::vacant()],
+            page_pool: None,
             active: 0,
         })
+    }
+    pub fn kv_layout(&self) -> Layout {
+        let t = &self.config.text_config;
+        let widths = (0..t.num_hidden_layers)
+            .map(|i| {
+                if t.is_full(i) {
+                    t.num_key_value_heads * t.head_dim
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Layout::new(widths, rink_core::KvCachePrecision::F16)
+    }
+    pub fn enable_paging(&mut self, pages: usize, slots: usize) -> Result<()> {
+        ensure!(
+            self.page_pool.is_none() && self.sequences.iter().all(|s| s.capacity == 0),
+            "enable paging on an idle model"
+        );
+        let layout = self.kv_layout();
+        if layout.bytes_per_token() == 0 {
+            return Ok(());
+        }
+        if slots > 1 {
+            self.kernels.enable_paging(&mut self.device)?;
+        }
+        self.page_pool = Some(PagePool::new(&mut self.device, &layout, pages)?);
+        Ok(())
+    }
+    pub fn paged_capacity(&self) -> Option<usize> {
+        self.page_pool.as_ref().map(PagePool::capacity)
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -558,6 +593,10 @@ impl<A: Accelerator> Bonsai<A> {
             batch <= sequence.capacity.saturating_sub(sequence.position),
             "context is full"
         );
+        if let Some(pool) = &mut self.page_pool {
+            pool.grow(&mut self.device, self.active, sequence.position + batch)?;
+        }
+        let table = self.page_pool.as_ref().and_then(|p| p.table(self.active));
         sequence.failed = true;
         if batch > 1 {
             self.device
@@ -670,7 +709,8 @@ impl<A: Accelerator> Bonsai<A> {
                         )?;
                     }
                     let n = t.num_key_value_heads * t.head_dim;
-                    r.run(
+                    r.run_kv(
+                        table,
                         "cache_write",
                         &[&s.k, &s.v, keys, values],
                         &[n, sequence.position, batch],
@@ -690,7 +730,8 @@ impl<A: Accelerator> Bonsai<A> {
                     for query in (0..batch).step_by(query_limit) {
                         let count = (batch - query).min(query_limit);
                         let parts = (sequence.position + query + count).div_ceil(partition);
-                        r.run(
+                        r.run_kv(
+                            table,
                             "attention_part",
                             &[&s.q, keys, values, &s.partials],
                             &[
@@ -946,13 +987,27 @@ impl<A: Accelerator> Runner<'_, A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
+        self.run_kv(None, name, buffers, ints, floats, threads, group)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_kv(
+        &mut self,
+        table: Option<&A::Buffer>,
+        name: &str,
+        buffers: &[&A::Buffer],
+        ints: &[usize],
+        floats: &[f32],
+        threads: usize,
+        group: usize,
+    ) -> Result<()> {
         // SAFETY: private forward graph, validated weight shapes/configuration and
         // scratch/cache extents. Each kernel's write/read prefix is described above.
         unsafe {
-            self.kernels.run(
+            self.kernels.run_with_pages(
                 self.device,
                 name,
                 buffers,
+                table,
                 Params::new(ints, floats),
                 threads,
                 group,
@@ -1167,18 +1222,26 @@ impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
                 && self.sequences.get(slot).is_none_or(|s| s.capacity == 0),
             "sequence slot is occupied or out of range"
         );
+        if self.page_pool.is_some() && self.sequences.iter().any(|s| s.capacity > 0) {
+            self.kernels.enable_paging(&mut self.device)?;
+        }
         let t = &self.config.text_config;
         let mut caches = Vec::with_capacity(t.num_hidden_layers);
         for i in 0..t.num_hidden_layers {
             caches.push(if t.is_full(i) {
                 let bytes = requested * t.num_key_value_heads * t.head_dim * 2;
                 // SAFETY: attention reads only the prefix written by this sequence.
-                unsafe {
-                    LayerCache::Full {
-                        keys: self.device.allocate_uninitialized(bytes)?,
-                        values: self.device.allocate_uninitialized(bytes)?,
-                    }
-                }
+                let (keys, values) =
+                    match self.page_pool.as_ref().and_then(|p| unsafe { p.layer(i) }) {
+                        Some(pair) => pair.clone(),
+                        None => unsafe {
+                            (
+                                self.device.allocate_uninitialized(bytes)?,
+                                self.device.allocate_uninitialized(bytes)?,
+                            )
+                        },
+                    };
+                LayerCache::Full { keys, values }
             } else {
                 let qkv = t.linear_keys() * 2 + t.linear_values();
                 LayerCache::Linear {
@@ -1190,6 +1253,9 @@ impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
                         .allocate(t.linear_values() * t.linear_key_head_dim * 4)?,
                 }
             });
+        }
+        if let Some(pool) = &mut self.page_pool {
+            pool.open(slot, requested)?;
         }
         let sequence = Sequence {
             caches,
@@ -1206,6 +1272,9 @@ impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
     }
 
     fn release_slot(&mut self, slot: usize) {
+        if let Some(pool) = &mut self.page_pool {
+            pool.release(slot);
+        }
         if let Some(seq) = self.sequences.get_mut(slot) {
             *seq = Sequence::vacant();
         }
@@ -1253,6 +1322,9 @@ impl<A: Accelerator> AutoregressiveModel for Bonsai<A> {
             }
         }
         self.device.synchronize()?;
+        if let Some(pool) = &mut self.page_pool {
+            pool.reset(self.active);
+        }
         self.sequences[self.active].position = 0;
         self.sequences[self.active].failed = false;
         Ok(())
@@ -1315,6 +1387,10 @@ impl<A: Accelerator> Bonsai<A> {
                 .all(|&v| (v as usize) < self.config.text_config.vocab_size),
             "token out of vocabulary"
         );
+        let end = self.position() + tokens.len();
+        if let Some(pool) = &mut self.page_pool {
+            pool.grow(&mut self.device, self.active, end)?;
+        }
         let mut completed = 0;
         for chunk in tokens.chunks(self.prefill_batch_limit) {
             completed += chunk.len();

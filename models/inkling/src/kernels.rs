@@ -29,6 +29,18 @@ pub const TENSOR_SOURCE: KernelSource<'static> = KernelSource {
     subgroup_size: Some(32),
 };
 
+const PAGED_SOURCE: KernelSource<'static> = KernelSource {
+    name: "inkling-paged-kv",
+    metal: Some(concat!(
+        "#define RINK_PAGED_KV 1\n",
+        include_str!("kernels.metal"),
+        "\n",
+        include_str!("prefill_attention.metal")
+    )),
+    cuda: None,
+    subgroup_size: Some(32),
+};
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct Params {
@@ -47,9 +59,25 @@ impl Params {
 }
 
 pub struct Kernels<A: Accelerator> {
+    paged: HashMap<&'static str, A::Kernel>,
     entries: HashMap<&'static str, A::Kernel>,
 }
 impl<A: Accelerator> Kernels<A> {
+    pub(crate) fn enable_paging(&mut self, device: &mut A) -> Result<()> {
+        for name in [
+            "cache_write",
+            "attention_partition_wide",
+            "attention_partition_prefetch",
+            "attention_partition_queries4",
+            "attention_partition_queries4_heads3",
+        ] {
+            if !self.paged.contains_key(name) {
+                self.paged
+                    .insert(name, device.compile(&PAGED_SOURCE, name)?);
+            }
+        }
+        Ok(())
+    }
     pub fn compile(device: &mut A) -> Result<Self> {
         let mut entries = HashMap::new();
         for name in [
@@ -139,7 +167,10 @@ impl<A: Accelerator> Kernels<A> {
         if let Ok(kernel) = device.compile(&TENSOR_SOURCE, "matmul_prefill_tensor") {
             entries.insert("matmul_prefill_tensor", kernel);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            paged: Default::default(),
+        })
     }
 
     pub fn has_tensor_prefill(&self) -> bool {
@@ -157,6 +188,20 @@ impl<A: Accelerator> Kernels<A> {
         threads: usize,
         group: usize,
     ) -> Result<()> {
+        // SAFETY: identical kernel ABI, using contiguous KV storage.
+        unsafe { self.run_with_pages(device, name, buffers, None, p, threads, group) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn run_with_pages(
+        &self,
+        device: &mut A,
+        name: &str,
+        buffers: &[&A::Buffer],
+        pages: Option<&A::Buffer>,
+        p: Params,
+        threads: usize,
+        group: usize,
+    ) -> Result<()> {
         assert!(
             buffers.len() <= 15,
             "kernel buffers overlap parameter binding"
@@ -166,8 +211,15 @@ impl<A: Accelerator> Kernels<A> {
             *slot = Argument::Buffer(*buffer);
         }
         // Parameter block is always binding 15.
+        let kernel = if let Some(table) = pages {
+            assert!(buffers.len() < 15);
+            args[buffers.len()] = Argument::Buffer(table);
+            &self.paged[name]
+        } else {
+            &self.entries[name]
+        };
         args[15] = Argument::Bytes(bytemuck::bytes_of(&p));
         // SAFETY: forwarded caller contract; argument bytes live until dispatch copies them.
-        unsafe { device.dispatch(&self.entries[name], &args, threads, group) }
+        unsafe { device.dispatch(kernel, &args, threads, group) }
     }
 }

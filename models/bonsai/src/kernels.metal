@@ -158,14 +158,25 @@ kernel void rope(device half *x [[buffer(0)]],constant Params &p [[buffer(15)]],
     x[offset]=half(a*c-b*s);x[offset+halfrot]=half(b*c+a*s);
 }
 
+
+// CPU PagePool uses 128-token pages, with identical physical IDs across full-attention layers.
+#ifdef RINK_PAGED_KV
+#define KV_TABLE(I) , device const uint* pages [[buffer(I)]]
+#define KV_ROW(X) ((pages[(X) >> 7] << 7) + ((X) & 127u))
+#define KV_DEST(BASE, STRIDE, I) (KV_ROW((BASE)+(I)/(STRIDE))*(STRIDE)+(I)%(STRIDE))
+#else
+#define KV_TABLE(I)
+#define KV_ROW(X) (X)
+#define KV_DEST(BASE, STRIDE, I) ((BASE)*(STRIDE)+(I))
+#endif
 kernel void cache_write(device const half *k [[buffer(0)]],device const half *v [[buffer(1)]],
-    device half *kc [[buffer(2)]],device half *vc [[buffer(3)]],constant Params &p [[buffer(15)]],uint i [[thread_position_in_grid]]) {
-    if(i<p.u[0]*max(1u,p.u[2])){kc[p.u[1]*p.u[0]+i]=k[i];vc[p.u[1]*p.u[0]+i]=v[i];}
+    device half *kc [[buffer(2)]],device half *vc [[buffer(3)]] KV_TABLE(4),constant Params &p [[buffer(15)]],uint i [[thread_position_in_grid]]) {
+    if(i<p.u[0]*max(1u,p.u[2])){uint dest=KV_DEST(p.u[1],p.u[0],i);kc[dest]=k[i];vc[dest]=v[i];}
 }
 
 // Parallel score reduction and value accumulation within each bounded KV tile.
 kernel void attention_part(device const half *q [[buffer(0)]],device const half *k [[buffer(1)]],
-    device const half *v [[buffer(2)]],device float *partials [[buffer(3)]],constant Params &p [[buffer(15)]],
+    device const half *v [[buffer(2)]],device float *partials [[buffer(3)]] KV_TABLE(4),constant Params &p [[buffer(15)]],
     uint item [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scores[256],reduction[8],denominators[8];
     uint parts=p.u[0],head=(item/parts)%p.u[2],part=item%parts,d=p.u[1];
@@ -173,9 +184,18 @@ kernel void attention_part(device const half *q [[buffer(0)]],device const half 
     if(query>=max(1u,p.u[6]))return;
     uint kh=head/(p.u[2]/p.u[3]),stride=p.u[3]*d,first=part*size;
     uint length=first<p.u[4]+token?min(size,p.u[4]+token-first):0;
+    // Tiles contain either 32 or 256 keys, so at most two page translations
+    // cover the entire score and value reduction.
+#ifdef RINK_PAGED_KV
+    uint first_row=length?KV_ROW(first):0;
+    uint second_row=length>128?KV_ROW(first+128):0;
+#define ATTENTION_ROW(T) ((T)<128?first_row+(T):second_row+((T)-128))
+#else
+#define ATTENTION_ROW(T) (first+(T))
+#endif
     for(uint t=tid/32;t<size;t+=4){
         float score=-INFINITY;
-        if(t<length){score=0;for(uint j=lane;j<d;j+=32)score+=float(q[(token*p.u[2]+head)*d+j])*float(k[(first+t)*stride+kh*d+j]);score=simd_sum(score)*p.f[0];}
+        if(t<length){score=0;for(uint j=lane;j<d;j+=32)score+=float(q[(token*p.u[2]+head)*d+j])*float(k[ATTENTION_ROW(t)*stride+kh*d+j]);score=simd_sum(score)*p.f[0];}
         if(lane==0)scores[t]=score;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -187,9 +207,11 @@ kernel void attention_part(device const half *q [[buffer(0)]],device const half 
     denom=simd_sum(denom);if(lane==0)denominators[tid/32]=denom;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint dest=item*(d+2);
-    for(uint j=tid;j<d;j+=128){float sum=0;for(uint t=0;t<length;t++)sum+=scores[t]*float(v[(first+t)*stride+kh*d+j]);partials[dest+j]=sum;}
+    for(uint j=tid;j<d;j+=128){float sum=0;for(uint t=0;t<length;t++)sum+=scores[t]*float(v[ATTENTION_ROW(t)*stride+kh*d+j]);partials[dest+j]=sum;}
     if(tid==0){partials[dest+d]=maximum;partials[dest+d+1]=(denominators[0]+denominators[1])+(denominators[2]+denominators[3]);}
 }
+
+#undef ATTENTION_ROW
 
 kernel void attention_finish(device const float *partials [[buffer(0)]],device const half *qgate [[buffer(1)]],
     device half *out [[buffer(2)]],constant Params &p [[buffer(15)]],uint i [[thread_position_in_grid]]) {
