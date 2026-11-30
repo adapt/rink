@@ -84,6 +84,11 @@ pub unsafe trait Accelerator {
     type Kernel;
     fn kind(&self) -> AcceleratorKind;
     fn name(&self) -> &str;
+    /// Hint that a recurring single-token dispatch sequence starts here.
+    /// Commands retain stream order and become visible at the usual sync points.
+    fn begin_decode(&mut self, _slot: usize) -> Result<()> {
+        Ok(())
+    }
     fn allocate(&mut self, bytes: usize) -> Result<Self::Buffer>;
     fn upload(&mut self, bytes: &[u8]) -> Result<Self::Buffer>;
     /// Allocate storage that will be overwritten before it is read.

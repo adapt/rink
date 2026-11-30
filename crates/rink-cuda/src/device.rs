@@ -1,3 +1,4 @@
+use crate::graph::{Graph, Launch};
 use cudarc::{
     driver::{CudaContext, CudaEvent, CudaStream, result, sys},
     nvrtc::{CompileOptions, compile_ptx_with_opts},
@@ -91,6 +92,12 @@ pub struct CudaKernel {
 }
 
 pub struct Cuda {
+    // Keep a bounded cache for the two default serving slots. Other slots
+    // can reuse either entry after all bindings and launch parameters update.
+    graphs: [Option<Graph>; 2],
+    recording: Option<usize>,
+    commands: Vec<Launch>,
+    retained: Vec<Rc<Allocation>>,
     owner: Rc<Owner>,
     modules: HashMap<String, Rc<Module>>,
     name: String,
@@ -123,6 +130,10 @@ impl Cuda {
         let (_, total) = result::mem_get_info()?;
         let stream = context.new_stream()?;
         Ok(Self {
+            graphs: [None, None],
+            recording: None,
+            commands: Vec::new(),
+            retained: Vec::new(),
             owner: Rc::new(Owner {
                 stream,
                 pending: Cell::new(false),
@@ -219,6 +230,36 @@ impl Cuda {
             .stream
             .record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?)
     }
+    fn flush_graph(&mut self) -> Result<()> {
+        let Some(slot) = self.recording else {
+            return Ok(());
+        };
+        if self.commands.is_empty() {
+            self.recording = None;
+            return Ok(());
+        }
+        self.owner.stream.context().bind_to_thread()?;
+        self.recording = None;
+        let index = slot % self.graphs.len();
+        let result = Graph::submit(
+            &mut self.graphs[index],
+            &self.commands,
+            self.owner.stream.cu_stream(),
+        );
+        if result.is_ok() {
+            self.owner.pending.set(true);
+        }
+        self.commands.clear();
+        // The last owner waits before freeing any allocation used by a launch.
+        self.retained.clear();
+        result
+    }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        let _ = self.synchronize();
+    }
 }
 
 // SAFETY: allocations and modules retain their owning stream. Their final drop
@@ -233,7 +274,15 @@ unsafe impl Accelerator for Cuda {
     fn name(&self) -> &str {
         &self.name
     }
+    fn begin_decode(&mut self, slot: usize) -> Result<()> {
+        self.flush_graph()?;
+        if self.kernels.is_none() {
+            self.recording = Some(slot);
+        }
+        Ok(())
+    }
     fn allocate(&mut self, bytes: usize) -> Result<CudaBuffer> {
+        self.flush_graph()?;
         let b = self.alloc_buffer(bytes)?;
         unsafe {
             result::memset_d8_async(b.ptr, 0, bytes, self.owner.stream.cu_stream())?;
@@ -334,11 +383,53 @@ unsafe impl Accelerator for Cuda {
         if threads == 0 {
             return Ok(());
         }
-        self.owner.stream.context().bind_to_thread()?;
         let cpu_start = self.profiling.then(Instant::now);
         if self.profiling && self.start.is_none() {
             self.start = Some(self.event()?);
         }
+        if self.recording.is_some() {
+            // Model kernels share fifteen optional buffer bindings and one
+            // by-value Params block. Other user kernels can use any launch ABI.
+            let model_args = match args {
+                [buffers @ .., Argument::Bytes(bytes)]
+                    if buffers.len() == 15
+                        && bytes.len() == 128
+                        && buffers.iter().all(|arg| !matches!(arg, Argument::Bytes(_))) =>
+                {
+                    Some((buffers, bytes))
+                }
+                _ => None,
+            };
+            if let Some((buffers, bytes)) = model_args {
+                let blocks = threads.div_ceil(group_size).try_into()?;
+                let mut addresses = [0; 15];
+                for (i, arg) in buffers.iter().enumerate() {
+                    if let Argument::Buffer(b) = arg {
+                        self.check_buffer(b)?;
+                        addresses[i] = b.ptr;
+                    }
+                }
+                self.retained
+                    .extend(buffers.iter().filter_map(|arg| match arg {
+                        Argument::Buffer(b) => Some(Rc::clone(&b.allocation)),
+                        _ => None,
+                    }));
+                self.commands.push(Launch {
+                    function: kernel.raw,
+                    blocks,
+                    threads: group_size as u32,
+                    buffers: addresses,
+                    parameters: (*bytes).try_into()?,
+                });
+                self.stats.dispatches += 1;
+                if let Some(start) = cpu_start {
+                    self.stats.encoding_seconds += start.elapsed().as_secs_f64();
+                }
+                return Ok(());
+            }
+            self.flush_graph()?;
+        }
+        self.owner.stream.context().bind_to_thread()?;
         let begin = self.kernels.is_some().then(|| self.event()).transpose()?;
         let mut ptrs = [0u64; 32];
         let mut params = [std::ptr::null_mut::<c_void>(); 32];
@@ -375,6 +466,7 @@ unsafe impl Accelerator for Cuda {
         Ok(())
     }
     fn synchronize(&mut self) -> Result<()> {
+        self.flush_graph()?;
         let cpu_start = self.profiling.then(Instant::now);
         let end = self.start.as_ref().map(|_| self.event()).transpose()?;
         self.owner.sync()?;
