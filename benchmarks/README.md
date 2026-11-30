@@ -1,5 +1,8 @@
 # Metal inference benchmarks
 
+The [paged KV cache measurements](paged-kv.md) compare solo generation and
+overlapping HTTP chats with the previous contiguous cache.
+
 See the [Bonsai 2.5 baseline](bonsai.md) for the second model's throughput,
 memory use, and comparison with the published MLX runtime.
 

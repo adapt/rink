@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def run(base, model, timing_trials):
+def run(base, model, timing_trials, timing_only):
     def request(path, body=None):
         data = None if body is None else json.dumps(body).encode()
         req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
@@ -103,6 +103,8 @@ def run(base, model, timing_trials):
     print(f"{model}: solo requests in sequence {serial_seconds:.2f}s, overlapping "
           f"median {median(durations):.2f}s ({timing_trials} trials), first visible deltas "
           f"{first:.2f}s and {second:.2f}s", flush=True)
+    if timing_only:
+        return
 
     # Long prompts exercise fragmented, multi-page attention during prefill too.
     # Compare only generated content here: the chunks used by a lone prefill
@@ -169,6 +171,8 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/release/rink"))
     parser.add_argument("--timing-trials", type=int, default=1,
                         help="number of overlapping request pairs to time")
+    parser.add_argument("--timing-only", action="store_true",
+                        help="stop after comparing solo and overlapping requests")
     args = parser.parse_args()
     if args.timing_trials <= 0:
         parser.error("--timing-trials must be positive")
@@ -180,8 +184,9 @@ def main():
             print(line.rstrip(), flush=True)
             match = re.search(r"Serving (\S+) on (http://\S+/v1)", line)
             if match:
-                run(match[2], match[1], args.timing_trials)
-                print("Passed concurrent chat, multi-turn history, overload, disconnect and cache reuse")
+                run(match[2], match[1], args.timing_trials, args.timing_only)
+                if not args.timing_only:
+                    print("Passed concurrent chat, multi-turn history, overload, disconnect and cache reuse")
                 return
         raise RuntimeError(f"server exited with {server.wait()}")
     finally:

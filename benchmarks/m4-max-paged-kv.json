@@ -1,0 +1,380 @@
+{
+  "device": "Apple M4 Max",
+  "unified_memory_gib": 48,
+  "context": 262144,
+  "precision": "f16",
+  "baseline": "71f80ed",
+  "paged": "94ce13d",
+  "single_chat": [
+    {
+      "model": "Inkling 2 Mini",
+      "prompt": 128,
+      "decode": 64,
+      "generated_ids_sha256": "e97258e5082160c87b7ef6cba6f893d74df2e2d897a0fd6474f9b8cb0956e499",
+      "before": {
+        "prefill": [
+          382.7953,
+          398.8618,
+          401.9132,
+          371.2079,
+          407.0467,
+          407.9507,
+          408.7771,
+          409.9875
+        ],
+        "decode": [
+          37.3833,
+          35.7261,
+          35.7876,
+          39.0801,
+          39.8934,
+          39.9175,
+          39.968,
+          38.3041
+        ]
+      },
+      "paged": {
+        "prefill": [
+          329.7257,
+          378.2922,
+          371.0067,
+          320.448,
+          406.8433,
+          407.0922,
+          408.3088,
+          402.3956
+        ],
+        "decode": [
+          39.1981,
+          38.6738,
+          37.851,
+          39.9089,
+          38.9693,
+          39.1586,
+          38.7234,
+          37.447
+        ]
+      }
+    },
+    {
+      "model": "Inkling 2 Mini",
+      "prompt": 2048,
+      "decode": 64,
+      "generated_ids_sha256": "3dee16c3698a1e218280a8653c8546f0d7fb086b9f2672f8bc88919640641c5d",
+      "before": {
+        "prefill": [
+          727.3495,
+          741.3954,
+          732.2978,
+          745.8671,
+          734.9003,
+          702.8511,
+          673.3793,
+          675.0679,
+          651.1394,
+          682.4745,
+          704.4657,
+          685.1341,
+          742.5433,
+          732.8433,
+          715.9961,
+          694.2303
+        ],
+        "decode": [
+          37.8754,
+          34.2085,
+          35.5209,
+          37.759,
+          37.6709,
+          37.9344,
+          38.0958,
+          34.5978,
+          37.4544,
+          34.8926,
+          37.793,
+          34.3786,
+          34.5755,
+          34.9646,
+          35.4008,
+          33.9071
+        ]
+      },
+      "paged": {
+        "prefill": [
+          630.292,
+          640.8652,
+          680.1712,
+          740.2521,
+          745.6944,
+          738.7947,
+          703.4499,
+          679.4938,
+          705.0468,
+          735.5395,
+          745.7708,
+          731.3586,
+          727.8579,
+          734.2879,
+          737.5479,
+          746.163
+        ],
+        "decode": [
+          36.3315,
+          34.4206,
+          34.2944,
+          37.7289,
+          37.4834,
+          37.1813,
+          34.7088,
+          34.7989,
+          35.2426,
+          36.3769,
+          37.7425,
+          34.7922,
+          35.2831,
+          36.7938,
+          37.6071,
+          37.3428
+        ]
+      }
+    },
+    {
+      "model": "Inkling 2 Mini",
+      "prompt": 8192,
+      "decode": 64,
+      "generated_ids_sha256": "6c141bba238ad9cb33f6db05d4ad30002a0b05512cecc2f1b3e9b358f4dd6d6c",
+      "before": {
+        "prefill": [
+          610.3841,
+          577.02,
+          587.7279
+        ],
+        "decode": [
+          33.2186,
+          32.2346,
+          36.6273
+        ]
+      },
+      "paged": {
+        "prefill": [
+          581.8867,
+          589.6195,
+          594.4104
+        ],
+        "decode": [
+          35.3732,
+          32.8729,
+          32.7553
+        ]
+      }
+    },
+    {
+      "model": "Bonsai 2.5",
+      "prompt": 128,
+      "decode": 64,
+      "generated_ids_sha256": "369862f0987f28e77acfbf807549c8da15e218237a8b1dede3934e906e0737d6",
+      "before": {
+        "prefill": [
+          230.4725,
+          229.6729,
+          230.5284,
+          231.0742,
+          230.4868,
+          231.0884,
+          230.4169,
+          230.8937
+        ],
+        "decode": [
+          38.4923,
+          38.5177,
+          36.7548,
+          36.3419,
+          36.2419,
+          38.348,
+          35.9506,
+          36.0845
+        ]
+      },
+      "paged": {
+        "prefill": [
+          231.4683,
+          229.9473,
+          228.5797,
+          231.0656,
+          230.8517,
+          229.452,
+          229.5059,
+          230.3918
+        ],
+        "decode": [
+          36.2517,
+          36.3113,
+          37.9513,
+          36.0358,
+          35.9103,
+          36.5449,
+          36.1448,
+          35.6806
+        ]
+      }
+    },
+    {
+      "model": "Bonsai 2.5",
+      "prompt": 2048,
+      "decode": 64,
+      "generated_ids_sha256": "f69a9839e47ffbd3a3b3f1f49311d17662f124b3d90e8334d449d65737768f45",
+      "before": {
+        "prefill": [
+          226.7647,
+          225.0944,
+          189.6613
+        ],
+        "decode": [
+          37.3833,
+          35.401,
+          34.6484
+        ]
+      },
+      "paged": {
+        "prefill": [
+          233.9372,
+          219.8129,
+          205.2186
+        ],
+        "decode": [
+          34.1186,
+          34.1681,
+          33.6309
+        ]
+      }
+    },
+    {
+      "model": "Bonsai 2.5",
+      "prompt": 8192,
+      "decode": 64,
+      "generated_ids_sha256": "1ac91b3b2415588c4c1ff09e895136887575862ecea16f605ecec188d9f47073",
+      "before": {
+        "prefill": [
+          177.9402,
+          162.9005,
+          151.0487
+        ],
+        "decode": [
+          30.5317,
+          32.4279,
+          29.7396
+        ]
+      },
+      "paged": {
+        "prefill": [
+          169.2403,
+          173.4279,
+          159.6242
+        ],
+        "decode": [
+          30.839,
+          30.8172,
+          30.5322
+        ]
+      }
+    }
+  ],
+  "concurrent_http": [
+    {
+      "model": "Inkling 2 Mini",
+      "before": {
+        "pair_seconds": 11.05,
+        "first_visible_seconds": [
+          5.63,
+          4.6
+        ]
+      },
+      "paged": {
+        "pair_seconds": 11.07,
+        "first_visible_seconds": [
+          5.7,
+          4.67
+        ]
+      }
+    },
+    {
+      "model": "Bonsai 2.5",
+      "before": {
+        "pair_seconds": 11.02,
+        "first_visible_seconds": [
+          0.91,
+          0.67
+        ]
+      },
+      "paged": {
+        "pair_seconds": 11.66,
+        "first_visible_seconds": [
+          0.72,
+          0.96
+        ]
+      },
+      "repeat": {
+        "before": 13.25,
+        "paged": 11.39
+      }
+    }
+  ],
+  "attention": [
+    {
+      "model": "Inkling 2 Mini",
+      "cache_length": 128,
+      "query_rows": 128,
+      "direct_ms": 0.957,
+      "interleaved_ms": 0.926
+    },
+    {
+      "model": "Inkling 2 Mini",
+      "cache_length": 2048,
+      "query_rows": 1024,
+      "direct_ms": 11.516,
+      "interleaved_ms": 11.811
+    },
+    {
+      "model": "Inkling 2 Mini",
+      "cache_length": 262144,
+      "query_rows": 1,
+      "direct_ms": 7.679,
+      "interleaved_ms": 7.642
+    },
+    {
+      "model": "Inkling 2 Mini",
+      "cache_length": 262144,
+      "query_rows": 4,
+      "direct_ms": 8.602,
+      "interleaved_ms": 8.809
+    },
+    {
+      "model": "Bonsai 2.5",
+      "cache_length": 128,
+      "query_rows": 1,
+      "direct_ms": 0.029,
+      "interleaved_ms": 0.03
+    },
+    {
+      "model": "Bonsai 2.5",
+      "cache_length": 2048,
+      "query_rows": 8,
+      "direct_ms": 0.389,
+      "interleaved_ms": 0.415
+    },
+    {
+      "model": "Bonsai 2.5",
+      "cache_length": 262144,
+      "query_rows": 1,
+      "direct_ms": 13.921,
+      "interleaved_ms": 13.918
+    },
+    {
+      "model": "Bonsai 2.5",
+      "cache_length": 262144,
+      "query_rows": 4,
+      "direct_ms": 54.512,
+      "interleaved_ms": 54.769
+    }
+  ]
+}
