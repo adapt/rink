@@ -220,7 +220,18 @@ kernel void attention_part(device const half *q [[buffer(0)]],device const half 
     denom=simd_sum(denom);if(lane==0)denominators[tid/32]=denom;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint dest=item*(d+2);
-    for(uint j=tid;j<d;j+=128){float sum=0;for(uint t=0;t<length;t++)sum+=scores[t]*float(v[ATTENTION_ROW(t)*stride+kh*d+j]);partials[dest+j]=sum;}
+    for(uint j=tid;j<d;j+=128){
+        float sum=0;
+#if defined(RINK_CUDA) && defined(RINK_PAGED_KV)
+        // Each physical page is contiguous. Keeping the two loops separate
+        // lets the CUDA compiler advance one pointer throughout each loop.
+        for(uint t=0;t<min(128u,length);++t)sum+=scores[t]*float(v[(first_row+t)*stride+kh*d+j]);
+        for(uint t=128;t<length;++t)sum+=scores[t]*float(v[(second_row+t-128)*stride+kh*d+j]);
+#else
+        for(uint t=0;t<length;t++)sum+=scores[t]*float(v[ATTENTION_ROW(t)*stride+kh*d+j]);
+#endif
+        partials[dest+j]=sum;
+    }
     if(tid==0){partials[dest+d]=maximum;partials[dest+d+1]=(denominators[0]+denominators[1])+(denominators[2]+denominators[3]);}
 }
 

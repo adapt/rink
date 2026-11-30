@@ -4,14 +4,12 @@
 typedef unsigned int uint;
 typedef unsigned char uchar;
 typedef unsigned short ushort;
-// Process adjacent KV partitions across all heads before moving to the next
-// tile. Grouped-query heads can then reuse the same keys and values in L2.
+// Process a KV partition across all query rows and heads before moving to
+// the next partition. Grouped-query heads can reuse keys and values in L2.
 DEV uint cuda_cache_group(uint group,uint parts) {
     if(parts<32) return group;
-    constexpr uint tile=8;
-    uint rows=gridDim.x/parts, first=group/(rows*tile)*tile;
-    uint local=group-first*rows, width=min(tile,parts-first);
-    return (local/width)*parts+first+local%width;
+    uint rows=gridDim.x/parts;
+    return (group%rows)*parts+group/rows;
 }
 #ifndef INFINITY
 #define INFINITY __int_as_float(0x7f800000)
