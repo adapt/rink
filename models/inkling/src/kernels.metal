@@ -863,6 +863,13 @@ kernel void nvfp4_decode_table(device float* table [[buffer(0)]], device const f
  table[i]=lut[code&7]*(code&8?-1.f:1.f)*fp8(uchar(scale))*factors[expert];
 }
 
+#ifdef RINK_CUDA
+kernel void nvfp4_packed_pairs(device uint* pairs [[buffer(0)]],constant Params& p [[buffer(15)]],uint i [[thread_position_in_grid]]) {
+    const float levels[8]={0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
+    uint a=i&15,b=(i>>4)&15;float s=fp8(uchar(i>>8));
+    pairs[i]=bf_pair(levels[a&7]*(a&8?-s:s),levels[b&7]*(b&8?-s:s));
+}
+#endif
 // Same projection ABI as expert_matvec, plus the exact NVFP4 table at buffer 6.
 kernel void expert_matvec_nvfp4(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const uchar* scales [[buffer(2)]], device const float* factors [[buffer(3)]], device const float* x [[buffer(4)]], device const float* routing [[buffer(5)]], device const float* table [[buffer(6)]], constant Params& p [[buffer(15)]], uint t [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint out=t/32,slot=out/p.u[0],row=out%p.u[0],token=slot/p.u[2];if(token>=p.u[5])return;

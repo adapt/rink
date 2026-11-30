@@ -60,6 +60,8 @@ def prepare(model, paged):
     src = re.sub(r"^(?:inline\s+)?(\w+\s+\w+\s*\()", r"__device__ __forceinline__ \1", src, flags=re.M)
     primitives = (ROOT / "primitives.cuh").read_text()
     native = (ROOT.parent / model / "src/cuda.cuh").read_text()
+    if model == "inkling":
+        native += "\n" + (ROOT.parent / model / "src/cuda_prefill.cuh").read_text()
     return "\n".join([primitives, native, src])
 
 

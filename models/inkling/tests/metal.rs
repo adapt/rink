@@ -2791,6 +2791,24 @@ fn native_prefill_experts_preserve_sparse_tiles_and_guards() {
                     .unwrap();
             }
         }
+        #[cfg(target_os = "linux")]
+        let pairs = {
+            let pairs = d.allocate(65536 * 4).unwrap();
+            // SAFETY: the table has one word per byte/scale combination.
+            unsafe {
+                kernels
+                    .run(
+                        &mut d,
+                        "nvfp4_packed_pairs",
+                        &[&pairs],
+                        Params::default(),
+                        65536,
+                        128,
+                    )
+                    .unwrap();
+            }
+            pairs
+        };
         for batch in [1usize, 31, 64, 129, 512] {
             for sparse in [false, true] {
                 let values: Vec<f32> = (0..batch * cols * if down { top } else { 1 })
@@ -2873,6 +2891,55 @@ fn native_prefill_experts_preserve_sparse_tiles_and_guards() {
                         assert!(
                             actual == reference,
                             "{name}, batch {batch}, sparse {sparse}"
+                        );
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let max_tiles = (batch * top + 31 * experts) / 32;
+                    let tiles = d.allocate((1 + 2 * max_tiles) * 4).unwrap();
+                    let cuda_name = name.replace("expert_prefill_", "expert_cuda_");
+                    d.write(&output, 0, bytemuck::cast_slice(&poison)).unwrap();
+                    // SAFETY: 32-slot tiles partition the same routes used by the reference above.
+                    unsafe {
+                        kernels
+                            .run(
+                                &mut d,
+                                "expert_tiles",
+                                &[&tiles, &groups],
+                                Params::new(&[experts, batch, 32], &[]),
+                                32,
+                                32,
+                            )
+                            .unwrap();
+                        kernels
+                            .run(
+                                &mut d,
+                                &cuda_name,
+                                &[
+                                    &output, &weights, &scales, &factors, &input, &groups, &tiles,
+                                    &pairs,
+                                ],
+                                Params::new(
+                                    &[rows, cols, top, format, usize::from(down), batch],
+                                    &[],
+                                ),
+                                rows.div_ceil(64) * max_tiles * 128,
+                                128,
+                            )
+                            .unwrap();
+                    }
+                    let actual = d.read(&output).unwrap();
+                    assert_eq!(&actual[length * 4..], &reference[length * 4..]);
+                    for (a, b) in actual[..length * 4]
+                        .chunks_exact(4)
+                        .zip(reference.chunks_exact(4))
+                    {
+                        let a = f32::from_le_bytes(a.try_into().unwrap());
+                        let b = f32::from_le_bytes(b.try_into().unwrap());
+                        assert!(
+                            (a - b).abs() < 0.0005 * (1. + b.abs()),
+                            "{cuda_name} batch {batch}: {a} vs {b}"
                         );
                     }
                 }

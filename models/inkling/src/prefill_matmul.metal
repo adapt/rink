@@ -213,15 +213,24 @@ void prefill_native_expert_tile(device float* y,device const uchar* w,device con
     else if(remaining<=32)prefill_native_expert_pipeline<32,Cols,Format,Down>(y,w,scales,x,groups,tiles,table,p.u[5],group,tid,scratch);
     else prefill_native_expert_pipeline<64,Cols,Format,Down>(y,w,scales,x,groups,tiles,table,p.u[5],group,tid,scratch);
 }
-#define NATIVE_EXPERT(NAME,COLS,FORMAT,DOWN) \
+#define NATIVE_EXPERT(NAME,COLS,FORMAT,DOWN,BODY) \
 kernel void NAME(device float* y [[buffer(0)]],device const uchar* w [[buffer(1)]],device const uchar* scales [[buffer(2)]],device const float* factors [[buffer(3)]],device const float* x [[buffer(4)]],device const uint* groups [[buffer(5)]],device const uint* tiles [[buffer(6)]],device const float* table [[buffer(7)]],constant Params& p [[buffer(15)]],uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
-    threadgroup float scratch[4096]; \
-    prefill_native_expert_tile<COLS,FORMAT,DOWN>(y,w,scales,factors,x,groups,tiles,table,p,group,tid,lane,scratch); \
+    BODY(COLS,FORMAT,DOWN) \
 }
-NATIVE_EXPERT(expert_prefill_nvfp4_up,2304,0,false)
-NATIVE_EXPERT(expert_prefill_nvfp4_down,1152,0,true)
-NATIVE_EXPERT(expert_prefill_mxfp8_up,2304,1,false)
-NATIVE_EXPERT(expert_prefill_mxfp8_down,1152,1,true)
+#define PORTABLE_BODY(COLS,FORMAT,DOWN) threadgroup float scratch[4096]; prefill_native_expert_tile<COLS,FORMAT,DOWN>(y,w,scales,factors,x,groups,tiles,table,p,group,tid,lane,scratch);
+NATIVE_EXPERT(expert_prefill_nvfp4_up,2304,0,false,PORTABLE_BODY)
+NATIVE_EXPERT(expert_prefill_nvfp4_down,1152,0,true,PORTABLE_BODY)
+NATIVE_EXPERT(expert_prefill_mxfp8_up,2304,1,false,PORTABLE_BODY)
+NATIVE_EXPERT(expert_prefill_mxfp8_down,1152,1,true,PORTABLE_BODY)
+#undef PORTABLE_BODY
+#ifdef RINK_CUDA
+#define CUDA_BODY(COLS,FORMAT,DOWN) cuda_routed_prefill<COLS,FORMAT==0,DOWN>(y,w,scales,factors,x,groups,tiles,(device const uint*)table,p);
+NATIVE_EXPERT(expert_cuda_nvfp4_up,2304,0,false,CUDA_BODY)
+NATIVE_EXPERT(expert_cuda_nvfp4_down,1152,0,true,CUDA_BODY)
+NATIVE_EXPERT(expert_cuda_mxfp8_up,2304,1,false,CUDA_BODY)
+NATIVE_EXPERT(expert_cuda_mxfp8_down,1152,1,true,CUDA_BODY)
+#undef CUDA_BODY
+#endif
 #undef NATIVE_EXPERT
 
 // 128-thread dense tiles for large BF16 projections. Columns must be a

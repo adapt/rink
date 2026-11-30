@@ -155,6 +155,12 @@ impl<A: Accelerator> Kernels<A> {
                 "matvec_bf16_cooperative",
                 "matmul_cuda_bf16",
                 "expert_cuda_nvfp4",
+                "expert_cuda_nvfp4_up",
+                "expert_cuda_nvfp4_down",
+                "expert_cuda_mxfp8_up",
+                "expert_cuda_mxfp8_down",
+                "nvfp4_packed_pairs",
+                "attention_prompt_tensor",
             ] {
                 entries.insert(name, device.compile(&SOURCE, name)?);
             }
@@ -172,6 +178,12 @@ impl<A: Accelerator> Kernels<A> {
             "attention_partition_queries4_heads3",
         ] {
             paged.insert(name, device.compile(&PAGED_SOURCE, name)?);
+        }
+        if device.kind() == rink_core::AcceleratorKind::Cuda {
+            paged.insert(
+                "attention_prompt_tensor",
+                device.compile(&PAGED_SOURCE, "attention_prompt_tensor")?,
+            );
         }
         Ok(Self { entries, paged })
     }
@@ -231,3 +243,6 @@ impl<A: Accelerator> Kernels<A> {
         unsafe { device.dispatch(kernel, &args, threads, group) }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod cuda_tests;

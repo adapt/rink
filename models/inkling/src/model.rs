@@ -135,6 +135,7 @@ pub struct Inkling<A: Accelerator> {
     vision: Option<VisionEncoder<A>>,
     weights: HashMap<String, Weight<A::Buffer>>,
     experts: Vec<ExpertPair<A::Buffer>>,
+    cuda_fp4_pairs: Option<A::Buffer>,
     sequences: Vec<Sequence<A::Buffer>>,
     page_pool: Option<PagePool<A::Buffer>>,
     active: usize,
@@ -216,6 +217,27 @@ impl<A: Accelerator> Inkling<A> {
                 )?,
             ));
         }
+        let cuda_fp4_pairs = if device.kind() == rink_core::AcceleratorKind::Cuda
+            && c.hidden_size == 2304
+            && c.intermediate_size == 1152
+            && c.num_experts_per_tok == 8
+        {
+            let table = device.allocate(65536 * 4)?;
+            // SAFETY: one thread initializes each of the 65536 packed pairs.
+            unsafe {
+                kernels.run(
+                    &mut device,
+                    "nvfp4_packed_pairs",
+                    &[&table],
+                    Params::default(),
+                    65536,
+                    128,
+                )?;
+            }
+            Some(table)
+        } else {
+            None
+        };
         let mut model = Self {
             device,
             kernels,
@@ -226,6 +248,7 @@ impl<A: Accelerator> Inkling<A> {
             vision: None,
             weights,
             experts,
+            cuda_fp4_pairs,
             sequences: vec![Sequence::vacant()],
             page_pool: None,
             active: 0,
@@ -969,33 +992,42 @@ impl<A: Accelerator> Inkling<A> {
         let profiles = self.w(&name!("{p}.rel_logits_proj.proj"));
         // More score groups hide latency on small decode grids. Both larger
         // decode grids and prompt batches benefit from ordered value prefetch.
-        // All paths retain the same dot products, softmax and partition sums.
-        let (partition_kernel, partition_threads, query_tile, partition_heads) = if local
-            && d == 128
-            && qh == 3 * kh
-            && self.batch >= 128
-            && capacity >= 132
-            && n == capacity
-        {
-            ("attention_partition_local_queries4_heads3", 256, 4, kh)
-        } else if d == 128
-            && qh == 3 * kh
-            && ((local && self.batch >= 4)
-                || (!local
-                    && self.device.kind() == rink_core::AcceleratorKind::Cuda
-                    && self.batch < 4
-                    && parts >= 32))
-        {
-            ("attention_partition_heads3", 256, 1, kh)
-        } else if !local && d == 128 && qh == 3 * kh && self.batch >= 4 && parts >= 8 {
-            ("attention_partition_queries4_heads3", 256, 4, kh)
-        } else if !local && d == 128 && self.batch >= 4 && parts >= 8 {
-            ("attention_partition_queries4", 256, 4, qh)
-        } else if self.batch == 1 && parts <= 2 {
-            ("attention_partition_wide", 512, 1, qh)
-        } else {
-            ("attention_partition_prefetch", 256, 1, qh)
-        };
+        // CUDA tensor prefill returns the same partition layout to the common
+        // softmax merge, including partial windows and masked queries.
+        let (partition_kernel, partition_threads, query_tile, partition_heads) =
+            if self.device.kind() == rink_core::AcceleratorKind::Cuda
+                && self.batch >= 64
+                && d == 128
+                && c.d_rel == 16
+                && self.kv_cache == KvCachePrecision::F16
+            {
+                ("attention_prompt_tensor", 128, 16, qh)
+            } else if local
+                && d == 128
+                && qh == 3 * kh
+                && self.batch >= 128
+                && capacity >= 132
+                && n == capacity
+            {
+                ("attention_partition_local_queries4_heads3", 256, 4, kh)
+            } else if d == 128
+                && qh == 3 * kh
+                && ((local && self.batch >= 4)
+                    || (!local
+                        && self.device.kind() == rink_core::AcceleratorKind::Cuda
+                        && self.batch < 4
+                        && parts >= 32))
+            {
+                ("attention_partition_heads3", 256, 1, kh)
+            } else if !local && d == 128 && qh == 3 * kh && self.batch >= 4 && parts >= 8 {
+                ("attention_partition_queries4_heads3", 256, 4, kh)
+            } else if !local && d == 128 && self.batch >= 4 && parts >= 8 {
+                ("attention_partition_queries4", 256, 4, qh)
+            } else if self.batch == 1 && parts <= 2 {
+                ("attention_partition_wide", 512, 1, qh)
+            } else {
+                ("attention_partition_prefetch", 256, 1, qh)
+            };
         let (finish_kernel, finish_threads) = if self.batch > 1 && (129..=2048).contains(&parts) {
             ("attention_finish_cached", 128)
         } else {
@@ -1075,9 +1107,13 @@ impl<A: Accelerator> Inkling<A> {
         let caps = [c.mlp_gate_softcap, c.mlp_up_softcap];
         let y = self.alloc(output_rows * top * self.batch)?;
         if let Some(groups) = groups {
-            // NVFP4 tables are already resident for decode. Reuse the same
-            // exact values in prefill without allocating another workspace.
-            let native = groups.tile_size == 64
+            // Native CUDA and Metal projections consume 32- and 64-slot tile lists.
+            let native_tile = if self.device.kind() == rink_core::AcceleratorKind::Cuda {
+                32
+            } else {
+                64
+            };
+            let native = groups.tile_size == native_tile
                 && rows == 2304
                 && top == 8
                 && cols == if down { 1152 } else { 2304 }
@@ -1090,7 +1126,7 @@ impl<A: Accelerator> Inkling<A> {
                 && rows >= 1024;
             let row_tile = if cuda_short {
                 128
-            } else if groups.tile_size == 64 {
+            } else if native || groups.tile_size == 64 {
                 64
             } else {
                 32
@@ -1100,9 +1136,21 @@ impl<A: Accelerator> Inkling<A> {
             } else {
                 128
             };
+            let lookup = if native {
+                self.cuda_fp4_pairs.clone().unwrap_or(lookup)
+            } else {
+                lookup
+            };
             self.run(
                 if cuda_short {
                     "expert_cuda_nvfp4"
+                } else if native && groups.tile_size == 32 {
+                    match (format, down) {
+                        (0, false) => "expert_cuda_nvfp4_up",
+                        (0, true) => "expert_cuda_nvfp4_down",
+                        (1, false) => "expert_cuda_mxfp8_up",
+                        _ => "expert_cuda_mxfp8_down",
+                    }
                 } else if native {
                     match (format, down) {
                         (0, false) => "expert_prefill_nvfp4_up",
@@ -1184,7 +1232,13 @@ impl<A: Accelerator> Inkling<A> {
         let count = self.batch * top;
         // Larger tiles pay off when enough tokens reuse each expert. Keep small
         // batches on eight-slot tiles to avoid multiplying mostly padding.
-        let tile_size = if self.batch >= 512 { 64 } else { 8 };
+        let tile_size = if self.cuda_fp4_pairs.is_some() && self.batch >= 64 {
+            32
+        } else if self.batch >= 512 {
+            64
+        } else {
+            8
+        };
         // Sum ceil(count_per_expert / tile_size), bounded by total slots plus
         // at most tile_size - 1 padding slots for each nonempty expert.
         let max_tiles = (count + (tile_size - 1) * experts.min(count)) / tile_size;
