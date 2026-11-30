@@ -137,7 +137,9 @@ impl Metal {
                 .current_allocated_size()
                 .saturating_add(bytes as u64)
                 <= self.recommended_memory(),
-            "allocation of {bytes} bytes exceeds Metal's recommended working set; reduce context capacity"
+            rink_core::InsufficientMemory(format!(
+                "allocation of {bytes} bytes exceeds Metal's recommended working set"
+            ))
         );
         // SAFETY: valid Objective-C device and selector. Use a raw nullable result so
         // allocation failure becomes an error instead of a foreign-types null pointer.
@@ -148,7 +150,10 @@ impl Metal {
             msg_send![device,
             newBufferWithLength: bytes as u64 options: MTLResourceOptions::StorageModeShared]
         };
-        ensure!(!ptr.is_null(), "Metal could not allocate {bytes} bytes");
+        ensure!(
+            !ptr.is_null(),
+            rink_core::InsufficientMemory(format!("Metal could not allocate {bytes} bytes"))
+        );
         // SAFETY: newBuffer returned a non-null owned (+1) MTLBuffer.
         let raw = unsafe { metal::Buffer::from_ptr(ptr) };
         // SAFETY: new shared buffer with no GPU accesses. Uploads initialize the

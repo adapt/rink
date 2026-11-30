@@ -1,12 +1,14 @@
-//! One cached sequence. Dense activations follow the released FP16 runtime;
-//! recurrent state and all reductions use FP32. Only text weights are uploaded.
+//! Cached sequences share packed text weights and scratch buffers. Dense activations
+//! follow the released FP16 runtime. Recurrent state and reductions use FP32.
 use crate::{
     config::{Config, TextConfig},
     kernels::{Kernels, Params},
 };
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
-use rink_core::{Accelerator, AutoregressiveModel, Buffer, checkpoint::Checkpoint};
+use rink_core::{
+    Accelerator, AutoregressiveModel, Buffer, MultiSequenceModel, checkpoint::Checkpoint,
+};
 use safetensors::{Dtype, tensor::TensorView};
 use std::{collections::BTreeMap, path::Path};
 
@@ -34,8 +36,6 @@ enum Attention<B> {
         o: Packed<B>,
         qnorm: B,
         knorm: B,
-        keys: B,
-        values: B,
     },
     Linear {
         qkv: Packed<B>,
@@ -47,10 +47,29 @@ enum Attention<B> {
         norm: B,
         alog: B,
         dt: B,
-        history: B,
-        state: B,
     },
 }
+enum LayerCache<B> {
+    Full { keys: B, values: B },
+    Linear { history: B, state: B },
+}
+struct Sequence<B> {
+    caches: Vec<LayerCache<B>>,
+    capacity: usize,
+    position: usize,
+    failed: bool,
+}
+impl<B> Sequence<B> {
+    fn vacant() -> Self {
+        Self {
+            caches: Vec::new(),
+            capacity: 0,
+            position: 0,
+            failed: true,
+        }
+    }
+}
+
 struct Layer<B> {
     input_norm: B,
     post_norm: B,
@@ -160,8 +179,8 @@ pub struct Bonsai<A: Accelerator> {
     scratch: Scratch<A::Buffer>,
     capacity: usize,
     prefill_batch_limit: usize,
-    position: usize,
-    failed: bool,
+    sequences: Vec<Sequence<A::Buffer>>,
+    active: usize,
 }
 
 fn tensor<'a>(cp: &'a Checkpoint, name: &str, shape: &[usize]) -> Result<TensorView<'a>> {
@@ -263,6 +282,17 @@ impl<A: Accelerator> Bonsai<A> {
         Self::load_with_prefill_batch(device, directory, capacity, DEFAULT_PREFILL_BATCH)
     }
     pub fn load_with_prefill_batch(
+        device: A,
+        directory: impl AsRef<Path>,
+        capacity: usize,
+        batch: usize,
+    ) -> Result<Self> {
+        let mut model = Self::load_for_serving(device, directory, capacity, batch)?;
+        model.reserve_slot(0, capacity)?;
+        Ok(model)
+    }
+    /// Load shared weights and workspace. The server reserves sequence caches at admission.
+    pub fn load_for_serving(
         mut device: A,
         directory: impl AsRef<Path>,
         capacity: usize,
@@ -377,11 +407,6 @@ impl<A: Accelerator> Bonsai<A> {
             )?;
             let attention = if t.is_full(i) {
                 let p = format!("{prefix}.self_attn");
-                let bytes = capacity * t.num_key_value_heads * t.head_dim * 2;
-                // SAFETY: only the prefix written by cache_write is read by attention.
-                let keys = unsafe { device.allocate_uninitialized(bytes)? };
-                // SAFETY: as above; reset discards the valid prefix without reading it.
-                let values = unsafe { device.allocate_uninitialized(bytes)? };
                 Attention::Full {
                     q: take(&format!("{p}.q_proj"))?,
                     k: take(&format!("{p}.k_proj"))?,
@@ -399,8 +424,6 @@ impl<A: Accelerator> Bonsai<A> {
                         &format!("{p}.k_norm.weight"),
                         &[t.head_dim],
                     )?,
-                    keys,
-                    values,
                 }
             } else {
                 let p = format!("{prefix}.linear_attn");
@@ -446,8 +469,6 @@ impl<A: Accelerator> Bonsai<A> {
                     )?,
                     alog: upload_half(&mut device, &cp, &format!("{p}.A_log"), &[hv])?,
                     dt: upload_half(&mut device, &cp, &format!("{p}.dt_bias"), &[hv])?,
-                    history: device.allocate((qkv * (t.linear_conv_kernel_dim - 1) * 2).max(4))?,
-                    state: device.allocate(t.linear_values() * t.linear_key_head_dim * 4)?,
                 }
             };
             layers.push(Layer {
@@ -475,8 +496,8 @@ impl<A: Accelerator> Bonsai<A> {
             scratch,
             capacity,
             prefill_batch_limit,
-            position: 0,
-            failed: false,
+            sequences: vec![Sequence::vacant()],
+            active: 0,
         })
     }
     pub fn config(&self) -> &Config {
@@ -494,7 +515,10 @@ impl<A: Accelerator> Bonsai<A> {
     }
 
     pub fn set_prefill_batch_limit(&mut self, limit: usize) -> Result<()> {
-        ensure!(!self.failed, "Bonsai session failed; reset before reuse");
+        ensure!(
+            !self.sequences[self.active].failed,
+            "Bonsai session failed; reset before reuse"
+        );
         ensure!(
             (1..=4096).contains(&limit) && limit.is_power_of_two(),
             "prefill batch must be a power of two from 1 through 4096"
@@ -514,7 +538,11 @@ impl<A: Accelerator> Bonsai<A> {
     }
 
     fn forward(&mut self, tokens: &[u32], logits: bool) -> Result<()> {
-        ensure!(!self.failed, "Bonsai session failed; reset before reuse");
+        let sequence = &mut self.sequences[self.active];
+        ensure!(
+            !sequence.failed,
+            "Bonsai session failed; reset before reuse"
+        );
         let batch = tokens.len();
         ensure!(
             batch > 0 && batch <= self.prefill_batch_limit,
@@ -527,10 +555,10 @@ impl<A: Accelerator> Bonsai<A> {
             "token out of vocabulary"
         );
         ensure!(
-            batch <= self.capacity.saturating_sub(self.position),
+            batch <= sequence.capacity.saturating_sub(sequence.position),
             "context is full"
         );
-        self.failed = true;
+        sequence.failed = true;
         if batch > 1 {
             self.device
                 .write(&self.scratch.ids, 0, bytemuck::cast_slice(tokens))?;
@@ -579,7 +607,7 @@ impl<A: Accelerator> Bonsai<A> {
                 256,
             )?;
         }
-        for layer in &self.layers {
+        for (layer, cache) in self.layers.iter().zip(&sequence.caches) {
             r.norm(
                 &s.x,
                 &layer.input_norm,
@@ -600,9 +628,10 @@ impl<A: Accelerator> Bonsai<A> {
                     o,
                     qnorm,
                     knorm,
-                    keys,
-                    values,
                 } => {
+                    let LayerCache::Full { keys, values } = cache else {
+                        unreachable!()
+                    };
                     r.packed_group(&[(q, &s.qgate), (k, &s.k), (v, &s.v)], &s.norm)?;
                     r.norm(
                         &s.qgate,
@@ -634,7 +663,7 @@ impl<A: Accelerator> Bonsai<A> {
                         r.run(
                             "rope",
                             &[x],
-                            &[t.head_dim, t.rotary_dim(), heads, self.position, batch],
+                            &[t.head_dim, t.rotary_dim(), heads, sequence.position, batch],
                             &[t.rope_parameters.rope_theta],
                             batch * heads * t.rotary_dim() / 2,
                             256,
@@ -644,23 +673,23 @@ impl<A: Accelerator> Bonsai<A> {
                     r.run(
                         "cache_write",
                         &[&s.k, &s.v, keys, values],
-                        &[n, self.position, batch],
+                        &[n, sequence.position, batch],
                         &[],
                         batch * n,
                         256,
                     )?;
-                    let partition = if self.position + batch <= 4096 {
+                    let partition = if sequence.position + batch <= 4096 {
                         32
                     } else {
                         256
                     };
-                    let max_parts = (self.position + batch).div_ceil(partition);
+                    let max_parts = (sequence.position + batch).div_ceil(partition);
                     let available = self.prefill_batch_limit.min(ATTENTION_QUERIES)
                         * attention_parts(self.capacity);
                     let query_limit = (available / max_parts).max(1).min(batch);
                     for query in (0..batch).step_by(query_limit) {
                         let count = (batch - query).min(query_limit);
-                        let parts = (self.position + query + count).div_ceil(partition);
+                        let parts = (sequence.position + query + count).div_ceil(partition);
                         r.run(
                             "attention_part",
                             &[&s.q, keys, values, &s.partials],
@@ -669,7 +698,7 @@ impl<A: Accelerator> Bonsai<A> {
                                 t.head_dim,
                                 t.num_attention_heads,
                                 t.num_key_value_heads,
-                                self.position + 1,
+                                sequence.position + 1,
                                 query,
                                 count,
                                 partition,
@@ -699,9 +728,10 @@ impl<A: Accelerator> Bonsai<A> {
                     norm,
                     alog,
                     dt,
-                    history,
-                    state,
                 } => {
+                    let LayerCache::Linear { history, state } = cache else {
+                        unreachable!()
+                    };
                     r.packed_group(&[(qkv, &s.qkv), (z, &s.z)], &s.norm)?;
                     r.dense(a, &s.norm, &s.a)?;
                     r.dense(b, &s.norm, &s.b)?;
@@ -844,12 +874,12 @@ impl<A: Accelerator> Bonsai<A> {
             )?;
             r.packed(&self.head, &s.norm, &s.logits)?;
         }
-        self.position += batch;
-        self.failed = false;
+        sequence.position += batch;
+        sequence.failed = false;
         Ok(())
     }
     fn greedy_token(&mut self) -> Result<u32> {
-        self.failed = true;
+        self.sequences[self.active].failed = true;
         let vocab = self.config.text_config.vocab_size;
         let parts = vocab.div_ceil(1024);
         // SAFETY: the first pass writes one choice per 1024 logits. The final
@@ -879,11 +909,11 @@ impl<A: Accelerator> Bonsai<A> {
             (token as usize) < vocab,
             "Bonsai produced non-finite logits"
         );
-        self.failed = false;
+        self.sequences[self.active].failed = false;
         Ok(token)
     }
     fn logits(&mut self) -> Result<Vec<f32>> {
-        self.failed = true;
+        self.sequences[self.active].failed = true;
         let bytes = self.device.read(&self.scratch.logits)?;
         let logits: Vec<_> = bytes
             .chunks_exact(2)
@@ -893,7 +923,7 @@ impl<A: Accelerator> Bonsai<A> {
             logits.iter().all(|x| x.is_finite()),
             "Bonsai produced non-finite logits"
         );
-        self.failed = false;
+        self.sequences[self.active].failed = false;
         Ok(logits)
     }
 }
@@ -1126,17 +1156,87 @@ impl<A: Accelerator> Runner<'_, A> {
     }
 }
 
+impl<A: Accelerator> MultiSequenceModel for Bonsai<A> {
+    fn reserve_slot(&mut self, slot: usize, requested: usize) -> Result<()> {
+        ensure!(
+            requested > 0 && requested <= self.capacity,
+            "invalid sequence capacity"
+        );
+        ensure!(
+            slot <= self.sequences.len()
+                && self.sequences.get(slot).is_none_or(|s| s.capacity == 0),
+            "sequence slot is occupied or out of range"
+        );
+        let t = &self.config.text_config;
+        let mut caches = Vec::with_capacity(t.num_hidden_layers);
+        for i in 0..t.num_hidden_layers {
+            caches.push(if t.is_full(i) {
+                let bytes = requested * t.num_key_value_heads * t.head_dim * 2;
+                // SAFETY: attention reads only the prefix written by this sequence.
+                unsafe {
+                    LayerCache::Full {
+                        keys: self.device.allocate_uninitialized(bytes)?,
+                        values: self.device.allocate_uninitialized(bytes)?,
+                    }
+                }
+            } else {
+                let qkv = t.linear_keys() * 2 + t.linear_values();
+                LayerCache::Linear {
+                    history: self
+                        .device
+                        .allocate((qkv * (t.linear_conv_kernel_dim - 1) * 2).max(4))?,
+                    state: self
+                        .device
+                        .allocate(t.linear_values() * t.linear_key_head_dim * 4)?,
+                }
+            });
+        }
+        let sequence = Sequence {
+            caches,
+            capacity: requested,
+            position: 0,
+            failed: false,
+        };
+        if slot == self.sequences.len() {
+            self.sequences.push(sequence);
+        } else {
+            self.sequences[slot] = sequence;
+        }
+        Ok(())
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        if let Some(seq) = self.sequences.get_mut(slot) {
+            *seq = Sequence::vacant();
+        }
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            self.sequences.get(slot).is_some_and(|s| s.capacity > 0),
+            "sequence slot is vacant"
+        );
+        self.active = slot;
+        Ok(())
+    }
+
+    fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()> {
+        self.prefill_forward(tokens, false, &mut |_| {})
+    }
+}
+
 impl<A: Accelerator> AutoregressiveModel for Bonsai<A> {
     fn context_capacity(&self) -> usize {
-        self.capacity
+        self.sequences[self.active].capacity
     }
     fn position(&self) -> usize {
-        self.position
+        self.sequences[self.active].position
     }
     fn reset(&mut self) -> Result<()> {
-        self.failed = true;
-        for l in &self.layers {
-            if let Attention::Linear { history, state, .. } = &l.attention {
+        ensure!(self.context_capacity() > 0, "sequence slot is vacant");
+        self.sequences[self.active].failed = true;
+        for cache in &self.sequences[self.active].caches {
+            if let LayerCache::Linear { history, state } = cache {
                 for b in [history, state] {
                     // SAFETY: both buffers have a length divisible by four; zeros writes each word once.
                     unsafe {
@@ -1153,8 +1253,8 @@ impl<A: Accelerator> AutoregressiveModel for Bonsai<A> {
             }
         }
         self.device.synchronize()?;
-        self.position = 0;
-        self.failed = false;
+        self.sequences[self.active].position = 0;
+        self.sequences[self.active].failed = false;
         Ok(())
     }
     fn step(&mut self, token: u32) -> Result<Vec<f32>> {
@@ -1179,7 +1279,7 @@ impl<A: Accelerator> Bonsai<A> {
         tokens: &[u32],
         mut progress: impl FnMut(usize),
     ) -> Result<Vec<f32>> {
-        self.prefill_forward(tokens, &mut progress)?;
+        self.prefill_forward(tokens, true, &mut progress)?;
         let logits = self.logits()?;
         progress(tokens.len());
         Ok(logits)
@@ -1189,15 +1289,24 @@ impl<A: Accelerator> Bonsai<A> {
         tokens: &[u32],
         mut progress: impl FnMut(usize),
     ) -> Result<u32> {
-        self.prefill_forward(tokens, &mut progress)?;
+        self.prefill_forward(tokens, true, &mut progress)?;
         let token = self.greedy_token()?;
         progress(tokens.len());
         Ok(token)
     }
-    fn prefill_forward(&mut self, tokens: &[u32], progress: &mut impl FnMut(usize)) -> Result<()> {
-        ensure!(!self.failed, "Bonsai session failed; reset before reuse");
+    fn prefill_forward(
+        &mut self,
+        tokens: &[u32],
+        project_last: bool,
+        progress: &mut impl FnMut(usize),
+    ) -> Result<()> {
         ensure!(
-            !tokens.is_empty() && tokens.len() <= self.capacity.saturating_sub(self.position),
+            !self.sequences[self.active].failed,
+            "Bonsai session failed; reset before reuse"
+        );
+        ensure!(
+            !tokens.is_empty()
+                && tokens.len() <= self.context_capacity().saturating_sub(self.position()),
             "empty prompt or context capacity exceeded"
         );
         ensure!(
@@ -1209,11 +1318,12 @@ impl<A: Accelerator> Bonsai<A> {
         let mut completed = 0;
         for chunk in tokens.chunks(self.prefill_batch_limit) {
             completed += chunk.len();
-            self.forward(chunk, completed == tokens.len())?;
-            if completed < tokens.len() {
-                self.failed = true;
+            let project = project_last && completed == tokens.len();
+            self.forward(chunk, project)?;
+            if !project {
+                self.sequences[self.active].failed = true;
                 self.device.synchronize()?;
-                self.failed = false;
+                self.sequences[self.active].failed = false;
                 progress(completed);
             }
         }

@@ -137,6 +137,26 @@ pub trait AutoregressiveModel {
     }
 }
 
+/// The device's working set cannot accommodate an allocation at this time.
+#[derive(Debug)]
+pub struct InsufficientMemory(pub String);
+impl std::fmt::Display for InsufficientMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for InsufficientMemory {}
+
+/// Independent sequences sharing one model and ordered device stream.
+pub trait MultiSequenceModel: AutoregressiveModel {
+    /// Reserve an empty slot for this many tokens. Publish it only on success.
+    fn reserve_slot(&mut self, slot: usize, capacity: usize) -> Result<()>;
+    fn release_slot(&mut self, slot: usize);
+    fn select_slot(&mut self, slot: usize) -> Result<()>;
+    /// Append a non-final prompt chunk and finish device work without sampling.
+    fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()>;
+}
+
 /// Deterministic greedy sampling; padded vocabulary entries must already be removed.
 pub fn greedy(logits: &[f32]) -> Result<u32> {
     ensure!(!logits.is_empty(), "cannot sample empty logits");

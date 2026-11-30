@@ -11,7 +11,7 @@ use crate::{
     workspace::{Arena, Pool},
 };
 use anyhow::{Context, Result, bail, ensure};
-use rink_core::{Accelerator, AutoregressiveModel, Buffer};
+use rink_core::{Accelerator, AutoregressiveModel, Buffer, MultiSequenceModel};
 use safetensors::Dtype;
 use std::sync::Arc;
 use std::{
@@ -56,6 +56,23 @@ struct Cache<B> {
     values: B,
     conv: Vec<B>,
     capacity: usize,
+}
+
+struct Sequence<B> {
+    caches: Vec<Cache<B>>,
+    capacity: usize,
+    position: usize,
+    failed: bool,
+}
+impl<B> Sequence<B> {
+    fn vacant() -> Self {
+        Self {
+            caches: Vec::new(),
+            capacity: 0,
+            position: 0,
+            failed: true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -105,7 +122,7 @@ fn attention_query_batch(batch: usize, elements_per_query: usize, budget: usize)
     queries
 }
 
-/// Single-sequence, streaming text decoder for the original Inkling 2 Mini checkpoint.
+/// Streaming text decoder for the original Inkling 2 Mini checkpoint.
 /// Uses float32 activations and accumulation, with native packed expert storage.
 pub struct Inkling<A: Accelerator> {
     device: A,
@@ -117,12 +134,11 @@ pub struct Inkling<A: Accelerator> {
     vision: Option<VisionEncoder<A>>,
     weights: HashMap<String, Weight<A::Buffer>>,
     experts: Vec<ExpertPair<A::Buffer>>,
-    caches: Vec<Cache<A::Buffer>>,
+    sequences: Vec<Sequence<A::Buffer>>,
+    active: usize,
     kv_cache: KvCachePrecision,
     attention_workspace: Option<A::Buffer>,
     capacity: usize,
-    position: usize,
-    failed: bool,
     pool: Pool<A::Buffer>,
     scratch: Arena<A::Buffer>,
     layer_scratch: Arena<A::Buffer>,
@@ -138,6 +154,17 @@ impl<A: Accelerator> Inkling<A> {
     }
 
     pub fn load_with_kv_cache(
+        device: A,
+        directory: &Path,
+        capacity: usize,
+        kv_cache: KvCachePrecision,
+    ) -> Result<Self> {
+        let mut model = Self::load_for_serving(device, directory, capacity, kv_cache)?;
+        model.reserve_slot(0, capacity)?;
+        Ok(model)
+    }
+    /// Load shared weights and workspace. The server reserves sequence caches at admission.
+    pub fn load_for_serving(
         mut device: A,
         directory: &Path,
         capacity: usize,
@@ -197,12 +224,11 @@ impl<A: Accelerator> Inkling<A> {
             vision: None,
             weights,
             experts,
-            caches: Vec::new(),
+            sequences: vec![Sequence::vacant()],
+            active: 0,
             kv_cache,
             attention_workspace: None,
             capacity,
-            position: 0,
-            failed: false,
             pool: Pool::new(),
             scratch: Arena::new(),
             layer_scratch: Arena::new(),
@@ -212,11 +238,33 @@ impl<A: Accelerator> Inkling<A> {
             prefill_batch_limit: 1024,
             batch: 1,
         };
-        model.reset()?;
+        model.device.synchronize()?;
         Ok(model)
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    pub fn cache_bytes(&self, tokens: usize) -> Result<usize> {
+        ensure!(
+            tokens > 0 && tokens <= self.capacity,
+            "invalid sequence capacity"
+        );
+        let c = &self.text;
+        Ok(self
+            .schedule
+            .iter()
+            .map(|visit| {
+                let (_, heads, dim) = c.attention_shape(visit.layer);
+                let kv = heads * dim;
+                let rows = if c.is_local(visit.layer) {
+                    tokens.min(c.sliding_window_size)
+                } else {
+                    tokens
+                };
+                2 * rows * kv * self.kv_cache.bytes()
+                    + 2 * (kv + c.hidden_size) * c.sconv_kernel_size * 4
+            })
+            .sum())
     }
     pub fn device_name(&self) -> &str {
         self.device.name()
@@ -530,7 +578,7 @@ impl<A: Accelerator> Inkling<A> {
         } else {
             (self.w(&name!("{prefix}.weight")), x.clone())
         };
-        let history = self.caches[visit.cache].conv[state].clone();
+        let history = self.sequences[self.active].caches[visit.cache].conv[state].clone();
         let y = self.alloc(channels * self.batch)?;
         let parallel = self.batch >= 8;
         self.run(
@@ -543,7 +591,7 @@ impl<A: Accelerator> Inkling<A> {
             &[
                 channels,
                 k,
-                self.position,
+                self.position(),
                 usize::from(dynamic_input.is_some()),
                 dim,
                 self.batch,
@@ -556,7 +604,7 @@ impl<A: Accelerator> Inkling<A> {
             self.run(
                 "convolution_commit",
                 &[&history, x],
-                &[channels, k, self.position, self.batch],
+                &[channels, k, self.position(), self.batch],
                 &[],
                 channels * k.min(self.batch),
                 128,
@@ -583,7 +631,7 @@ impl<A: Accelerator> Inkling<A> {
                 heads,
                 usize::from(scale.is_some()),
                 self.batch,
-                self.position,
+                self.position(),
                 self.config.text_config.log_scaling_n_floor,
             ],
             &[
@@ -653,11 +701,11 @@ impl<A: Accelerator> Inkling<A> {
             return Ok(convolved);
         }
         let w = self.w(&name!("layers.{}.{kind}_sconv.weight", visit.layer));
-        let history = self.caches[visit.cache].conv[state].clone();
+        let history = self.sequences[self.active].caches[visit.cache].conv[state].clone();
         let geometry = [
             h,
             taps,
-            self.position,
+            self.position(),
             self.batch,
             top,
             usize::from(residual.is_some()),
@@ -758,9 +806,9 @@ impl<A: Accelerator> Inkling<A> {
             c.rel_l2_clip_threshold,
             !local,
         )?;
-        let cache = &self.caches[visit.cache];
+        let cache = &self.sequences[self.active].caches[visit.cache];
         let (keys, values, capacity) = (cache.keys.clone(), cache.values.clone(), cache.capacity);
-        let n = (self.position + self.batch).min(capacity);
+        let n = (self.position() + self.batch).min(capacity);
         let extent = if local {
             c.sliding_window_size
         } else {
@@ -776,7 +824,7 @@ impl<A: Accelerator> Inkling<A> {
             qh,
             kh,
             d,
-            self.position,
+            self.position(),
             capacity,
             n,
             c.d_rel,
@@ -856,7 +904,7 @@ impl<A: Accelerator> Inkling<A> {
             &[
                 kh * d,
                 capacity,
-                self.position,
+                self.position(),
                 self.batch,
                 self.kv_cache.shader_flag(),
             ],
@@ -1337,7 +1385,7 @@ impl<A: Accelerator> Inkling<A> {
         ensure!(
             logits.iter().all(|x| x.is_finite()),
             "non-finite logits at position {}",
-            self.position
+            self.position()
         );
         Ok(logits)
     }
@@ -1371,17 +1419,20 @@ impl<A: Accelerator> Inkling<A> {
         ensure!(
             invalid == 0,
             "non-finite logits at position {}",
-            self.position
+            self.position()
         );
         Ok(token)
     }
     fn validate_tokens(&self, tokens: &[u32]) -> Result<()> {
-        ensure!(!self.failed, "session failed; reset before reuse");
+        ensure!(
+            !self.sequences[self.active].failed,
+            "session failed; reset before reuse"
+        );
         ensure!(!tokens.is_empty(), "prompt must not be empty");
         ensure!(
-            tokens.len() <= self.capacity.saturating_sub(self.position),
+            tokens.len() <= self.context_capacity().saturating_sub(self.position()),
             "context capacity {} exhausted",
-            self.capacity
+            self.context_capacity()
         );
         ensure!(
             tokens
@@ -1397,7 +1448,7 @@ impl<A: Accelerator> Inkling<A> {
         progress: &mut dyn FnMut(PrefillProgress),
     ) -> Result<A::Buffer> {
         self.validate_tokens(tokens)?;
-        self.failed = true;
+        self.sequences[self.active].failed = true;
         self.attention_workspace(attention_elements(
             &self.config.text_config,
             self.capacity,
@@ -1414,7 +1465,7 @@ impl<A: Accelerator> Inkling<A> {
             let batch = prefill_batch(tokens.len() - completed, self.prefill_batch_limit);
             let chunk = &tokens[completed..completed + batch];
             hidden = Some(self.hidden(chunk)?);
-            self.position += chunk.len();
+            self.sequences[self.active].position += chunk.len();
             completed += chunk.len();
             if completed < tokens.len() {
                 self.device.synchronize()?;
@@ -1453,7 +1504,7 @@ impl<A: Accelerator> Inkling<A> {
                 && !tokens[end..].contains(&self.config.image_token_id),
             "prompt must contain one contiguous image placeholder per image tile"
         );
-        self.failed = true;
+        self.sequences[self.active].failed = true;
         self.device.synchronize()?;
         self.release_workspaces();
         let config = self.config.vision_config.as_ref().unwrap();
@@ -1495,7 +1546,7 @@ impl<A: Accelerator> Inkling<A> {
             let hi = end.min(offset + chunk.len());
             let replacement = (lo < hi).then(|| (&features, lo - start, lo - offset, hi - lo));
             hidden = Some(self.hidden_with_image(chunk, replacement)?);
-            self.position += chunk.len();
+            self.sequences[self.active].position += chunk.len();
             offset += chunk.len();
             if offset < tokens.len() {
                 self.device.synchronize()?;
@@ -1515,7 +1566,7 @@ impl<A: Accelerator> Inkling<A> {
     pub fn prefill_image(&mut self, tokens: &[u32], image: &Image) -> Result<Vec<f32>> {
         let hidden = self.prefill_image_hidden(tokens, image, &mut |_| {})?;
         let result = self.logits(&hidden)?;
-        self.failed = false;
+        self.sequences[self.active].failed = false;
         Ok(result)
     }
 
@@ -1532,7 +1583,7 @@ impl<A: Accelerator> Inkling<A> {
     ) -> Result<u32> {
         let hidden = self.prefill_image_hidden(tokens, image, &mut progress)?;
         let result = self.select(&hidden)?;
-        self.failed = false;
+        self.sequences[self.active].failed = false;
         progress(PrefillProgress::Complete);
         Ok(result)
     }
@@ -1545,38 +1596,31 @@ impl<A: Accelerator> Inkling<A> {
     ) -> Result<u32> {
         let hidden = self.prefill_hidden(tokens, &mut progress)?;
         let result = self.select(&hidden)?;
-        self.failed = false;
+        self.sequences[self.active].failed = false;
         progress(PrefillProgress::Complete);
         Ok(result)
     }
 }
 
-impl<A: Accelerator> AutoregressiveModel for Inkling<A> {
-    fn context_capacity(&self) -> usize {
-        self.capacity
-    }
-    fn position(&self) -> usize {
-        self.position
-    }
-    fn reset(&mut self) -> Result<()> {
-        self.failed = true;
-        self.device.synchronize()?;
-        // Cache reads are bounded by the absolute sequence position. At position
-        // zero every visible KV entry and convolution tap is written before use;
-        // old allocations can be retained without clearing their contents.
-        if !self.caches.is_empty() {
-            self.position = 0;
-            self.scratch.reset();
-            self.failed = false;
-            return Ok(());
-        }
+impl<A: Accelerator> MultiSequenceModel for Inkling<A> {
+    fn reserve_slot(&mut self, slot: usize, requested: usize) -> Result<()> {
+        ensure!(
+            requested > 0 && requested <= self.capacity,
+            "invalid sequence capacity"
+        );
+        ensure!(
+            slot <= self.sequences.len()
+                && self.sequences.get(slot).is_none_or(|s| s.capacity == 0),
+            "sequence slot is occupied or out of range"
+        );
         let c = self.text.clone();
+        let mut caches = Vec::new();
         for visit in self.schedule.clone().iter().copied() {
             let (_, heads, dim) = c.attention_shape(visit.layer);
             let capacity = if c.is_local(visit.layer) {
-                self.capacity.min(c.sliding_window_size)
+                requested.min(c.sliding_window_size)
             } else {
-                self.capacity
+                requested
             };
             let kv = heads * dim;
             let mut conv = Vec::new();
@@ -1590,39 +1634,91 @@ impl<A: Accelerator> AutoregressiveModel for Inkling<A> {
             // cache_write; current positions come from the fresh K/V tensors.
             let keys = unsafe { self.device.allocate_uninitialized(bytes)? };
             let values = unsafe { self.device.allocate_uninitialized(bytes)? };
-            self.caches.push(Cache {
+            caches.push(Cache {
                 keys,
                 values,
                 conv,
                 capacity,
             });
         }
-        self.position = 0;
-        self.failed = false;
+        let sequence = Sequence {
+            caches,
+            capacity: requested,
+            position: 0,
+            failed: false,
+        };
+        if slot == self.sequences.len() {
+            self.sequences.push(sequence);
+        } else {
+            self.sequences[slot] = sequence;
+        }
+        Ok(())
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        if let Some(seq) = self.sequences.get_mut(slot) {
+            *seq = Sequence::vacant();
+        }
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            self.sequences.get(slot).is_some_and(|s| s.capacity > 0),
+            "sequence slot is vacant"
+        );
+        self.active = slot;
+        Ok(())
+    }
+
+    fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()> {
+        self.prefill_hidden(tokens, &mut |_| {})?;
+        self.device.synchronize()?;
+        self.sequences[self.active].failed = false;
+        Ok(())
+    }
+}
+
+impl<A: Accelerator> AutoregressiveModel for Inkling<A> {
+    fn context_capacity(&self) -> usize {
+        self.sequences[self.active].capacity
+    }
+    fn position(&self) -> usize {
+        self.sequences[self.active].position
+    }
+    fn reset(&mut self) -> Result<()> {
+        ensure!(self.context_capacity() > 0, "sequence slot is vacant");
+        self.sequences[self.active].failed = true;
+        self.device.synchronize()?;
+        // Cache reads are bounded by the absolute sequence position. At position
+        // zero every visible KV entry and convolution tap is written before use;
+        // old allocations can be retained without clearing their contents.
+        self.scratch.reset();
+        self.sequences[self.active].position = 0;
+        self.sequences[self.active].failed = false;
         Ok(())
     }
     fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.validate_tokens(&[token])?;
-        self.failed = true;
+        self.sequences[self.active].failed = true;
         let hidden = self.hidden(&[token])?;
         let result = self.logits(&hidden)?;
-        self.position += 1;
-        self.failed = false;
+        self.sequences[self.active].position += 1;
+        self.sequences[self.active].failed = false;
         Ok(result)
     }
     fn step_greedy(&mut self, token: u32) -> Result<u32> {
         self.validate_tokens(&[token])?;
-        self.failed = true;
+        self.sequences[self.active].failed = true;
         let hidden = self.hidden(&[token])?;
         let result = self.select(&hidden)?;
-        self.position += 1;
-        self.failed = false;
+        self.sequences[self.active].position += 1;
+        self.sequences[self.active].failed = false;
         Ok(result)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let hidden = self.prefill_hidden(tokens, &mut |_| {})?;
         let result = self.logits(&hidden)?;
-        self.failed = false;
+        self.sequences[self.active].failed = false;
         Ok(result)
     }
     fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
