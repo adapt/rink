@@ -1,0 +1,365 @@
+{
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "machine": "a2-highgpu-1g",
+  "driver": "580.178.04",
+  "toolkit": "12.9",
+  "baseline_revision": "ebcc0ee",
+  "optimized_revision": "a1ae432",
+  "context": 262144,
+  "page_tokens": 128,
+  "kv_precision": "f16",
+  "decode_tokens": 64,
+  "single_chat": [
+    {
+      "model": "inkling-2-mini",
+      "prompt": 128,
+      "baseline": {
+        "prefill_tps": [
+          335.478,
+          366.329,
+          366.171
+        ],
+        "decode_tps": [
+          52.717,
+          52.71,
+          52.718
+        ],
+        "peak_gpu_bytes": 29334896640
+      },
+      "final": {
+        "prefill_tps": [
+          416.121,
+          478.671,
+          478.563
+        ],
+        "decode_tps": [
+          56.342,
+          56.823,
+          56.906
+        ],
+        "peak_gpu_bytes": 29360062464
+      },
+      "output_sha256_u32le": "5b0a22859d192b3fc58439a8b44d3a83150e1ad717d854c30ccf760a78757e8c"
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 2048,
+      "baseline": {
+        "prefill_tps": [
+          643.509,
+          643.714,
+          643.656
+        ],
+        "decode_tps": [
+          50.441,
+          50.445,
+          50.432
+        ],
+        "peak_gpu_bytes": 30129717248
+      },
+      "final": {
+        "prefill_tps": [
+          781.943,
+          782.236,
+          782.357
+        ],
+        "decode_tps": [
+          53.829,
+          54.144,
+          54.146
+        ],
+        "peak_gpu_bytes": 30154883072
+      },
+      "output_sha256_u32le": "b2c8e3b0087f306c28fc2c77eec45a5376b06ca2f9a9432132347ee32d682ecf"
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 8192,
+      "baseline": {
+        "prefill_tps": [
+          578.544,
+          578.547,
+          578.507
+        ],
+        "decode_tps": [
+          48.178,
+          48.176,
+          48.175
+        ],
+        "peak_gpu_bytes": 30129717248
+      },
+      "final": {
+        "prefill_tps": [
+          688.072,
+          688.154,
+          688.101
+        ],
+        "decode_tps": [
+          50.522,
+          51.02,
+          50.932
+        ],
+        "peak_gpu_bytes": 30154883072
+      },
+      "output_sha256_u32le": "8d01891d6056416692a8ecefccc95f6d69afad107c4c73cef6d25e25dd62300f"
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "prompt": 128,
+      "baseline": {
+        "prefill_tps": [
+          512.508,
+          549.294,
+          548.07
+        ],
+        "decode_tps": [
+          43.298,
+          43.297,
+          43.299
+        ],
+        "peak_gpu_bytes": 26262568960
+      },
+      "final": {
+        "prefill_tps": [
+          738.021,
+          808.763,
+          808.784
+        ],
+        "decode_tps": [
+          49.401,
+          49.791,
+          49.791
+        ],
+        "peak_gpu_bytes": 26283540480
+      },
+      "output_sha256_u32le": "f6da2ad97de54890fbcef2965e85b07bc980b0802b3be83e27691fc57ba1b5d3"
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "prompt": 2048,
+      "baseline": {
+        "prefill_tps": [
+          637.257,
+          637.247,
+          637.318
+        ],
+        "decode_tps": [
+          42.267,
+          42.254,
+          42.251
+        ],
+        "peak_gpu_bytes": 26262568960
+      },
+      "final": {
+        "prefill_tps": [
+          835.68,
+          835.755,
+          835.664
+        ],
+        "decode_tps": [
+          48.458,
+          48.465,
+          48.464
+        ],
+        "peak_gpu_bytes": 26283540480
+      },
+      "output_sha256_u32le": "f418ee5b63741ae8926b57c7ff1e125c2ad1dfb0bb24ce398a5235314eb470a5"
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "prompt": 8192,
+      "baseline": {
+        "prefill_tps": [
+          453.729,
+          453.631,
+          453.643
+        ],
+        "decode_tps": [
+          38.225,
+          38.23,
+          38.236
+        ],
+        "peak_gpu_bytes": 26262568960
+      },
+      "final": {
+        "prefill_tps": [
+          650.382,
+          650.352,
+          650.365
+        ],
+        "decode_tps": [
+          43.747,
+          44.068,
+          44.038
+        ],
+        "peak_gpu_bytes": 26283540480
+      },
+      "output_sha256_u32le": "ad45d8ac0cce37bfb965d1407075d019338aad81a55c1440bb415d20cf8ea0d6"
+    }
+  ],
+  "attention_partitions": [
+    {
+      "model": "inkling",
+      "history": 128,
+      "queries": 128,
+      "direct_ms": 0.122,
+      "interleaved_ms": 0.116
+    },
+    {
+      "model": "inkling",
+      "history": 2048,
+      "queries": 1024,
+      "direct_ms": 6.815,
+      "interleaved_ms": 7.097
+    },
+    {
+      "model": "inkling",
+      "history": 262144,
+      "queries": 1,
+      "direct_ms": 2.729,
+      "interleaved_ms": 2.731,
+      "prior_interleaved_ms": 3.375
+    },
+    {
+      "model": "inkling",
+      "history": 262144,
+      "queries": 4,
+      "direct_ms": 7.416,
+      "interleaved_ms": 7.682
+    },
+    {
+      "model": "bonsai",
+      "history": 128,
+      "queries": 1,
+      "direct_ms": 0.016,
+      "interleaved_ms": 0.019
+    },
+    {
+      "model": "bonsai",
+      "history": 2048,
+      "queries": 8,
+      "direct_ms": 0.238,
+      "interleaved_ms": 0.248
+    },
+    {
+      "model": "bonsai",
+      "history": 262144,
+      "queries": 1,
+      "direct_ms": 2.465,
+      "interleaved_ms": 2.481,
+      "prior_interleaved_ms": 3.541
+    },
+    {
+      "model": "bonsai",
+      "history": 262144,
+      "queries": 4,
+      "direct_ms": 8.448,
+      "interleaved_ms": 8.519,
+      "prior_interleaved_ms": 13.474
+    }
+  ],
+  "http": [
+    {
+      "model": "inkling-2-mini",
+      "prompt": 126,
+      "completion": 1,
+      "baseline_s": [
+        0.5786,
+        0.5762,
+        0.5762,
+        0.5761
+      ],
+      "optimized_s": [
+        0.5274,
+        0.525,
+        0.5249,
+        0.525
+      ],
+      "choices_sha256": "b83138c2fd26ea1048bdcbeaceab0fa289f084497b8b3486bde829a59a461486"
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 2114,
+      "completion": 1,
+      "baseline_s": [
+        3.5662,
+        3.5654,
+        3.5654,
+        3.566
+      ],
+      "optimized_s": [
+        2.9863,
+        2.9858,
+        2.9857,
+        2.985
+      ],
+      "choices_sha256": "b83138c2fd26ea1048bdcbeaceab0fa289f084497b8b3486bde829a59a461486"
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 8414,
+      "completion": 1,
+      "baseline_s": [
+        15.1162,
+        15.1145,
+        15.1132,
+        15.1129
+      ],
+      "optimized_s": [
+        12.746,
+        12.7434,
+        12.7421,
+        12.7419
+      ],
+      "choices_sha256": "b83138c2fd26ea1048bdcbeaceab0fa289f084497b8b3486bde829a59a461486"
+    },
+    {
+      "model": "inkling-2-mini",
+      "prompt": 27,
+      "completion": 192,
+      "baseline_s": [
+        3.766,
+        3.7628,
+        3.7632,
+        3.7631
+      ],
+      "optimized_s": [
+        3.4459,
+        3.4406,
+        3.4396,
+        3.441
+      ],
+      "choices_sha256": "7898b83a563a695b3ec9054096a20df42e9d983c4a6f06382982e2050558471f"
+    }
+  ],
+  "logits": [
+    {
+      "model": "inkling-2-mini",
+      "values": 2000580,
+      "sha256_f32le": "83d4e387e98c895e87fa4358fc25af3f0a1a79712d3931a54861f9f61995153f"
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "values": 2483200,
+      "sha256_f32le": "e75606a6e31b77aa97817981b0c99ba0e467ae37062c6cd5cbfce2f733c4d97b"
+    }
+  ],
+  "overlapping_streams": [
+    {
+      "model": "inkling-2-mini",
+      "serial_s": 7.28,
+      "overlapping_s": 7.31
+    },
+    {
+      "model": "bonsai-2.5-27b",
+      "serial_s": 7.92,
+      "overlapping_s": 8.05
+    }
+  ],
+  "inkling_module_prepare_seconds": {
+    "baseline_empty_driver_cache": 15.8689,
+    "optimized_empty_driver_cache": 16.325,
+    "baseline_warm_driver_cache": 0.332592,
+    "optimized_warm_driver_cache": 0.345265
+  }
+}

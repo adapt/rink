@@ -1,7 +1,10 @@
 # Inference benchmarks
 
-The NVIDIA A100 report covers both models, two concurrent HTTP chats and
-attention on a populated 262,144-token cache. [A100 measurements](cuda-a100.md)
+The latest NVIDIA A100 measurements compare CUDA prefill, decode, HTTP latency
+and paged attention on both released checkpoints. [A100 optimizations](cuda-a100-optimization.md)
+
+The original A100 report includes two concurrent HTTP chats and a comparison
+with Metal. [Initial A100 measurements](cuda-a100.md)
 
 The [paged KV cache measurements](paged-kv.md) compare solo generation and
 overlapping HTTP chats with the previous contiguous cache.
