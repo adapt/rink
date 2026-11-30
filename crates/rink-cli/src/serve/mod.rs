@@ -1,9 +1,10 @@
+mod auth;
 mod codec;
 mod scheduler;
 #[cfg(test)]
 mod tests;
 
-use crate::models::loaded::Model;
+use crate::{ServeOptions, models::loaded::Model};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -23,8 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
-    net::{SocketAddr, TcpListener},
-    path::Path,
+    net::TcpListener,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -51,15 +51,20 @@ fn now() -> u64 {
         .as_secs()
 }
 
-pub fn run(
-    path: &Path,
-    listen: SocketAddr,
-    context: usize,
-    slots: usize,
-    queued: usize,
-    chunk: usize,
-    kv_pool_tokens: Option<usize>,
-) -> Result<()> {
+pub fn run(options: ServeOptions) -> Result<()> {
+    let ServeOptions {
+        model: path,
+        listen,
+        context,
+        max_active,
+        max_queued,
+        kv_pool_tokens,
+        prefill_chunk,
+        api_key,
+    } = options;
+    let api_key = api_key.map(auth::ApiKey::new).transpose()?;
+    let slots = usize::from(max_active);
+    let queued = usize::from(max_queued);
     let directory = path
         .canonicalize()
         .with_context(|| format!("opening {}", path.display()))?;
@@ -98,13 +103,7 @@ pub fn run(
         next_id: AtomicU64::new(1),
         started: now(),
     });
-    let router = Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(complete))
-        .layer(DefaultBodyLimit::max(
-            context.saturating_mul(128).max(2 << 20),
-        ))
-        .with_state(app);
+    let router = router(app, api_key);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -124,12 +123,26 @@ pub fn run(
         &codec,
         jobs,
         slots,
-        chunk.min(idle_chunk),
+        usize::from(prefill_chunk).min(idle_chunk),
         idle_chunk,
     );
     http.join()
         .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))??;
     Ok(())
+}
+
+fn router(app: Arc<App>, api_key: Option<auth::ApiKey>) -> Router {
+    let router = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(complete))
+        .layer(DefaultBodyLimit::max(
+            app.context.saturating_mul(128).max(2 << 20),
+        ))
+        .with_state(app);
+    match api_key {
+        Some(key) => router.layer(axum::middleware::from_fn_with_state(key, auth::authorize)),
+        None => router,
+    }
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {

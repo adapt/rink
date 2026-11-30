@@ -2,6 +2,103 @@ use super::*;
 use rink_core::AutoregressiveModel;
 
 #[test]
+fn bearer_key_guards_the_entire_router_before_chat_extraction() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request as HttpRequest, header},
+    };
+    use tower::ServiceExt;
+
+    let codec = Codec::Bonsai(
+        rink_bonsai::chat::Codec::new(crate::bonsai_chat_fixture::tokenizer()).unwrap(),
+    );
+    let (jobs, mut queued) = mpsc::channel(1);
+    let app = Arc::new(App {
+        name: "tiny".into(),
+        codec: Arc::new(codec),
+        context: 128,
+        pool_tokens: 128,
+        jobs,
+        capacity: Arc::new(Semaphore::new(1)),
+        next_id: AtomicU64::new(1),
+        started: 0,
+    });
+    let key = auth::ApiKey::new("test-token==".into()).unwrap();
+    let protected = router(app.clone(), Some(key));
+    let open = router(app.clone(), None);
+    let request = |method: &str, path: &str, credentials: &[&str]| {
+        let mut req = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        for value in credentials {
+            req = req.header(header::AUTHORIZATION, *value);
+        }
+        req.body(Body::from("{")).unwrap()
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for (method, path, credentials) in [
+                ("GET", "/v1/models", &[][..]),
+                ("POST", "/v1/chat/completions", &[]),
+                ("POST", "/v1/chat/completions", &["Bearer Test-token=="]),
+                ("GET", "/v1/models", &["Basic test-token=="]),
+                (
+                    "GET",
+                    "/v1/models",
+                    &["Bearer test-token==", "Bearer test-token=="],
+                ),
+                ("GET", "/v1/models?api_key=test-token==", &[]),
+                ("GET", "/unknown", &[]),
+            ] {
+                let response = protected
+                    .clone()
+                    .oneshot(request(method, path, credentials))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["error"]["code"], "invalid_api_key");
+            }
+            let valid = &["bEaReR  test-token=="];
+            let response = protected
+                .clone()
+                .oneshot(request("GET", "/v1/models", valid))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = protected
+                .oneshot(request("POST", "/v1/chat/completions", valid))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let response = open
+                .oneshot(request("GET", "/v1/models", &[]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        });
+    assert!(matches!(
+        queued.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(app.capacity.available_permits(), 1);
+}
+
+#[test]
+fn rejects_empty_or_unusable_bearer_keys_at_startup() {
+    for value in ["", " ", "=", "a b", "a,b", "a=b", "a\n", "é"] {
+        assert!(auth::ApiKey::new(value.into()).is_err());
+    }
+    assert!(auth::ApiKey::new("aZ09-._~+/==".into()).is_ok());
+}
+
+#[test]
 fn text_history_uses_native_framing_and_accepts_text_parts() {
     let history = json!([
         {"role":"system","content":"Rules"},

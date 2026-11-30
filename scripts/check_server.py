@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 from statistics import median
@@ -14,9 +15,13 @@ from urllib.request import Request, urlopen
 
 
 def run(base, model, timing_trials, timing_only):
+    headers = {"Content-Type": "application/json"}
+    if api_key := os.getenv("RINK_API_KEY"):
+        headers["Authorization"] = f"Bearer {api_key}"
+
     def request(path, body=None):
         data = None if body is None else json.dumps(body).encode()
-        req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
+        req = Request(base + path, data=data, headers=headers)
         return urlopen(req, timeout=120)
 
     def expect_error(body, status, code):

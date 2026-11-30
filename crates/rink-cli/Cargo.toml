@@ -13,13 +13,14 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 rink-core.workspace = true
 rink-bonsai.workspace = true
 rink-inkling.workspace = true
 rink-tools.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+subtle = "2.6"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
 tokenizers.workspace = true
 
@@ -31,3 +32,4 @@ rink-cuda.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

@@ -136,30 +136,36 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct ServeOptions {
+    #[arg(long, default_value = "checkpoints/inkling-2-mini")]
+    model: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    listen: std::net::SocketAddr,
+    /// Require this bearer key on every HTTP request.
+    #[arg(long, env = "RINK_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// Maximum token count for one chat, including its reply.
+    #[arg(long, default_value_t = CHAT_CONTEXT)]
+    context: usize,
+    /// Maximum concurrent chats. Requests also need room in GPU memory.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..))]
+    max_active: u16,
+    /// Number of additional requests that can wait for a slot.
+    #[arg(long, default_value_t = 16)]
+    max_queued: u16,
+    /// Total tokens in the shared GPU KV pool (automatically sized by default).
+    #[arg(long)]
+    kv_pool_tokens: Option<usize>,
+    /// Maximum prompt tokens per round while multiple chats are active.
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
+    prefill_chunk: u16,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Serve concurrent OpenAI-compatible text chats from one GPU-resident checkpoint.
-    Serve {
-        #[arg(long, default_value = "checkpoints/inkling-2-mini")]
-        model: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        listen: std::net::SocketAddr,
-        /// Maximum token count for one chat, including its reply.
-        #[arg(long, default_value_t = CHAT_CONTEXT)]
-        context: usize,
-        /// Maximum concurrent chats. Requests also need room in GPU memory.
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..))]
-        max_active: u16,
-        /// Number of additional requests that can wait for a slot.
-        #[arg(long, default_value_t = 16)]
-        max_queued: u16,
-        /// Total tokens in the shared GPU KV pool (automatically sized by default).
-        #[arg(long)]
-        kv_pool_tokens: Option<usize>,
-        /// Maximum prompt tokens per round while multiple chats are active.
-        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
-        prefill_chunk: u16,
-    },
+    Serve(ServeOptions),
     /// Benchmark fixed prompt/decode lengths; emit JSON with GPU counters and timings.
     Bench {
         #[arg(long, default_value = "checkpoints/inkling-2-mini")]
@@ -323,41 +329,17 @@ mod generation_tests {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve {
-            model,
-            listen,
-            context,
-            max_active,
-            max_queued,
-            kv_pool_tokens,
-            prefill_chunk,
-        } => {
+        Command::Serve(options) => {
             ensure!(
-                context >= 2,
+                options.context >= 2,
                 "--context must leave room for a prompt and reply"
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                serve::run(
-                    &model,
-                    listen,
-                    context,
-                    max_active.into(),
-                    max_queued.into(),
-                    prefill_chunk.into(),
-                    kv_pool_tokens,
-                )
+                serve::run(options)
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
-                let _ = (
-                    model,
-                    listen,
-                    max_active,
-                    max_queued,
-                    prefill_chunk,
-                    kv_pool_tokens,
-                );
                 anyhow::bail!("serving requires macOS with Metal or Linux with CUDA")
             }
         }

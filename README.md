@@ -63,22 +63,30 @@ directly. Python and MLX are not needed to run it. See the
 
 ## Serve concurrent chats
 
-Select one checkpoint when starting the server. The same command runs on Metal and CUDA.
+Select one checkpoint when starting the server. Set `RINK_API_KEY` to require a shared key on every request. The same command runs on Metal and CUDA.
 
 ```sh
+export RINK_API_KEY="$(openssl rand -hex 32)"
 cargo run --release -- serve --model checkpoints/bonsai-2.5-27b
 ```
 
 Point an OpenAI Chat Completions client at `http://127.0.0.1:8080/v1`.
 The model ID is the checkpoint directory name and is returned by `GET /v1/models`.
-Clients that require an API key can use `local`. The server binds to loopback by
-default and has no authentication.
+Set the client's `api_key` or `OPENAI_API_KEY` to the same value. Both the model
+list and chat completions require `Authorization: Bearer <key>`. Missing or
+incorrect credentials receive HTTP 401. [Bearer authentication](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $RINK_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model":"bonsai-2.5-27b","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
+
+The server also accepts `--api-key KEY`. The environment variable keeps the
+key out of the server's command line. Restart with a new key to rotate it.
+With both settings omitted, local clients can use any placeholder key.
+Rink binds to loopback by default. For remote access, use an SSH tunnel or HTTPS.
 
 Multiple clients can stream concurrently. Each request supplies its own message
 history, including prior assistant replies, and ends with a user message. The
