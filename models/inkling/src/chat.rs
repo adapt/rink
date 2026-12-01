@@ -131,17 +131,7 @@ impl Codec {
             self.preamble(&mut out, effort, tools)?;
         }
         if let Some(tokens) = image_tokens {
-            ensure!(
-                tokens > 0
-                    && tokens
-                        <= (crate::image::MAX_IMAGE_DIMENSION as usize)
-                            .div_ceil(40)
-                            .pow(2),
-                "invalid image token count"
-            );
-            out.extend([self.special.user, self.special.image]);
-            out.extend(std::iter::repeat_n(self.special.patch, tokens));
-            out.push(self.special.end);
+            self.image_message(&mut out, self.special.user, "", tokens)?;
         }
         self.message(&mut out, self.special.user, "", self.special.text, prompt)?;
         Ok(out)
@@ -220,6 +210,7 @@ impl Codec {
             }
             match turn {
                 ChatTurn::System(text) => self.message(&mut out, s.system, "", s.text, text)?,
+                ChatTurn::UserImage(count) => self.image_message(&mut out, s.user, "", *count)?,
                 ChatTurn::User(text) => self.message(&mut out, s.user, "", s.text, text)?,
                 ChatTurn::Assistant { text, calls } => {
                     if !text.is_empty() || calls.is_empty() {
@@ -252,6 +243,18 @@ impl Codec {
     /// processor expands the image marker to one placeholder per visual tile.
     pub fn tool_image(&self, name: &str, image_tokens: usize) -> Result<Vec<u32>> {
         ensure!(valid_tool_name(name), "invalid tool name");
+        let mut out = Vec::new();
+        self.image_message(&mut out, self.special.tool, name, image_tokens)?;
+        Ok(out)
+    }
+
+    fn image_message(
+        &self,
+        out: &mut Vec<u32>,
+        author: u32,
+        name: &str,
+        image_tokens: usize,
+    ) -> Result<()> {
         ensure!(
             image_tokens > 0
                 && image_tokens
@@ -260,12 +263,12 @@ impl Codec {
                         .pow(2),
             "invalid image token count"
         );
-        let mut out = vec![self.special.tool];
-        self.ordinary(&mut out, name)?;
+        out.push(author);
+        self.ordinary(out, name)?;
         out.push(self.special.image);
         out.extend(std::iter::repeat_n(self.special.patch, image_tokens));
         out.push(self.special.end);
-        Ok(out)
+        Ok(())
     }
 }
 

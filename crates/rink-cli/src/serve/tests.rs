@@ -1,3 +1,4 @@
+use super::prompt::Prompt;
 use super::*;
 use rink_core::AutoregressiveModel;
 
@@ -117,7 +118,10 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         "<|message_user|><|content_text|>Next<|end_message|>"
     );
     assert_eq!(
-        codec.prompt(&messages, &Settings::default()).unwrap().0,
+        codec
+            .prompt(&messages, &Settings::default(), 4096)
+            .unwrap()
+            .tokens,
         crate::chat_fixture::wire(&ink, expected)
     );
     let bonsai = crate::bonsai_chat_fixture::tokenizer();
@@ -128,14 +132,11 @@ fn text_history_uses_native_framing_and_accepts_text_parts() {
         "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
     assert_eq!(
-        codec.prompt(&messages, &Settings::default()).unwrap().0,
+        codec
+            .prompt(&messages, &Settings::default(), 4096)
+            .unwrap()
+            .tokens,
         crate::bonsai_chat_fixture::wire(&bonsai, expected)
-    );
-    assert!(
-        serde_json::from_value::<Message>(json!({
-            "role":"user","content":[{"type":"image_url","image_url":{"url":"example"}}]
-        }))
-        .is_err()
     );
 }
 
@@ -190,11 +191,17 @@ fn api_tools_use_the_native_chat_declarations_and_result_framing() {
         ),
     ] {
         assert_eq!(
-            codec.prompt(&request.messages, &settings).unwrap().0,
+            codec
+                .prompt(&request.messages, &settings, 4096)
+                .unwrap()
+                .tokens,
             expected
         );
         let rendered = tokenizer
-            .decode(&codec.prompt(&history, &settings).unwrap().0, false)
+            .decode(
+                &codec.prompt(&history, &settings, 4096).unwrap().tokens,
+                false,
+            )
             .unwrap();
         assert!(
             rendered.contains("Rules") && rendered.contains(result),
@@ -236,8 +243,10 @@ fn tool_history_matches_each_result_to_one_call_in_its_round() {
     let result = |id| json!({"role":"tool","tool_call_id":id,"content":"ok"});
     let messages: Vec<Message> =
         serde_json::from_value(json!([calls, result("b"), result("a")])).unwrap();
-    assert!(matches!(protocol::history(&messages).unwrap().last(),
-        Some(rink_core::chat::ChatTurn::ToolResults(results)) if results == &[("right","ok"),("left","ok")]));
+    assert!(
+        matches!(protocol::history(&messages, 4096).unwrap().0.last(),
+        Some(rink_core::chat::ChatTurn::ToolResults(results)) if results == &[("right","ok"),("left","ok")])
+    );
     for invalid in [
         json!([result("a")]),
         json!([calls, result("a")]),
@@ -247,7 +256,7 @@ fn tool_history_matches_each_result_to_one_call_in_its_round() {
         json!([{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"x","arguments":"[]"}}]},result("a")]),
     ] {
         let messages: Vec<Message> = serde_json::from_value(invalid).unwrap();
-        assert!(protocol::history(&messages).is_err());
+        assert!(protocol::history(&messages, 4096).is_err());
     }
 }
 
@@ -353,7 +362,7 @@ fn worker_failures_reach_json_and_streaming_clients_with_the_request_id() {
                 let (job,admitted)=submissions.recv().await.unwrap();
                 admitted.send(Ok(0)).unwrap();
                 if !interrupted {
-                    job.output.send(Output::Failed("parsing generated token: expected an assistant message".into())).await.unwrap();
+                    job.output.send(Output::Failed(ApiError::internal("parsing generated token: expected an assistant message"))).await.unwrap();
                 }
                 job.id
             };
@@ -382,6 +391,7 @@ struct Echo {
     reservations: Vec<(usize, bool)>,
     // Record which tokens were prefetched/decoded to check fairness deterministically.
     work: Vec<(usize, Vec<u32>)>,
+    images: Vec<(usize, usize, usize, usize)>,
 }
 impl Echo {
     fn append(&mut self, tokens: &[u32]) {
@@ -412,6 +422,20 @@ impl AutoregressiveModel for Echo {
         Ok(*tokens.last().unwrap())
     }
 }
+impl scheduler::ServeModel for Echo {
+    fn prefill_image_prefix(&mut self, tokens: &[u32], image: &rink_inkling::Image) -> Result<()> {
+        assert_eq!(tokens.len(), image.token_count());
+        self.images.push((
+            self.slot,
+            self.positions[self.slot],
+            image.width(),
+            image.height(),
+        ));
+        self.append(tokens);
+        Ok(())
+    }
+}
+
 impl MultiSequenceModel for Echo {
     fn reserve_slot(&mut self, slot: usize, capacity: usize) -> Result<()> {
         assert_eq!(self.capacities[slot], 0);
@@ -453,9 +477,8 @@ fn memory_pressure_waits_for_a_release_and_rejects_only_a_job_that_cannot_fit_al
         let (admit, admission) = oneshot::channel();
         let job = Job {
             id: "test".into(),
-            header_tokens: 0,
             settings: Settings::default(),
-            prompt: vec![token],
+            prompt: Prompt::new(vec![token], 0),
             limit,
             output,
             _permit: capacity.clone().try_acquire_owned().unwrap(),
@@ -496,9 +519,8 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
         jobs.try_send((
             Job {
                 id: "test".into(),
-                header_tokens: 0,
                 settings: Settings::default(),
-                prompt: vec![token; prompt_len],
+                prompt: Prompt::new(vec![token; prompt_len], 0),
                 limit,
                 output,
                 _permit: capacity.clone().try_acquire_owned().unwrap(),
@@ -534,7 +556,7 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
     // Even with its receiver alive, the slow chat gets evicted when its buffer fills.
     assert!(matches!(slow.try_recv(), Ok(Output::Text(_))));
     assert!(
-        matches!(slow.try_recv(), Ok(Output::Failed(e)) if e.contains("client output buffer full"))
+        matches!(slow.try_recv(), Ok(Output::Failed(e)) if e.2.contains("client output buffer full"))
     );
     for (receiver, expected) in [(&mut survivor, "bbbbbb"), (&mut replacement, "dd")] {
         let mut text = String::new();
@@ -548,9 +570,77 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
                     assert_eq!((reason, tokens), ("length", expected.len()));
                     break;
                 }
-                Output::Failed(error) => panic!("{error}"),
+                Output::Failed(error) => panic!("{error:?}"),
             }
         }
         assert_eq!(text, expected);
+    }
+}
+
+#[test]
+fn inline_images_use_native_framing_and_reach_the_selected_slot_as_complete_images() {
+    let t = crate::chat_fixture::tokenizer();
+    let ink = rink_inkling::chat::Codec::new(t).unwrap();
+    let native = ink.user_turn("First?", Some(6), Some(0.0), &[]).unwrap();
+    let codec = Codec::Inkling(ink);
+    let part = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFEAAAApCAIAAADCnFLNAAAAS0lEQVR4nO3PMQ0AMBADsfAn3TL4NUMsHYBzXrJW/4CZmZmZmZmZmXml/gEzMzMzMzMzM/NK/QNmZmZmZmZmZuaV+gfMzMzMzMx3H6C67Lz1kPYvAAAAAElFTkSuQmCC","detail":"auto"}});
+    let first = json!({"role":"user","content":[part,{"type":"text","text":"First?"}]});
+    let messages = serde_json::from_value::<Vec<Message>>(json!([first])).unwrap();
+    let settings = Settings::default();
+    assert_eq!(
+        codec.prompt(&messages, &settings, 4096).unwrap().tokens,
+        native
+    );
+    let history = serde_json::from_value::<Vec<Message>>(json!([
+        first, {"role":"assistant","content":"Red."},
+        {"role":"user","content":[{"type":"text","text":"Again?"},part,part]}
+    ]))
+    .unwrap();
+    let prompt = codec.prompt(&history, &settings, 4096).unwrap();
+    let expected: Vec<_> = prompt
+        .images
+        .iter()
+        .map(|im| (0, im.patches.start, 81, 41))
+        .collect();
+    assert_eq!(expected.len(), 3);
+    let (jobs, rx) = mpsc::channel(1);
+    let (output, _events) = mpsc::channel(4);
+    let (admit, admission) = oneshot::channel();
+    jobs.try_send((
+        Job {
+            id: "test-images".into(),
+            prompt,
+            settings,
+            limit: 1,
+            output,
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        },
+        admit,
+    ))
+    .unwrap();
+    drop(jobs);
+    let mut model = Echo::default();
+    scheduler::run(&mut model, &codec, rx, 1, 2, 2);
+    admission.blocking_recv().unwrap().unwrap();
+    assert_eq!(model.images, expected);
+    assert!(codec.prompt(&messages, &Settings::default(), 5).is_err());
+    let bonsai = Codec::Bonsai(
+        rink_bonsai::chat::Codec::new(crate::bonsai_chat_fixture::tokenizer()).unwrap(),
+    );
+    assert!(
+        bonsai
+            .prompt(&messages, &Settings::default(), 4096)
+            .is_err()
+    );
+    for url in [
+        "https://example.org/image.png",
+        "data:image/png;base64,!",
+        "data:image/jpeg;base64,aGVsbG8=",
+    ] {
+        let messages = serde_json::from_value::<Vec<Message>>(json!([
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}
+        ]))
+        .unwrap();
+        assert!(codec.prompt(&messages, &Settings::default(), 4096).is_err());
     }
 }

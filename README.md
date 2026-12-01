@@ -90,10 +90,17 @@ Rink binds to loopback by default. For remote access, use an SSH tunnel or HTTPS
 
 Multiple clients can stream concurrently. Each request supplies its own message
 history and ends with a user message or the results of an assistant's tool calls.
-The server supports text chat with greedy decoding, JSON or SSE responses,
+The server supports greedy decoding, JSON or SSE responses,
 `max_completion_tokens` (also `max_tokens`), and streaming usage counts.
 The default reply allowance is 16,384 tokens or the remaining context, whichever is
 smaller. Set `reasoning_effort` to `none` (default), `low`, `medium`, or `high`.
+
+Inkling accepts images in user messages, including earlier turns. Send a content
+array with `{"type":"text","text":"What is this?"}` and an `image_url` part
+such as `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`.
+Supply inline 8-bit PNG or JPEG data. Parts are processed in order and each
+40-by-40-pixel tile counts as one prompt token, including partial edge tiles.
+A cached prefix containing an image is reused only for identical image bytes.
 
 Pass OpenAI-style function definitions in `tools`. With `tool_choice: "auto"`
 (default), the model can answer directly or return calls with

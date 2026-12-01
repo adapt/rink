@@ -1,3 +1,4 @@
+use super::prompt::Attachment;
 use anyhow::{Context, Result, ensure};
 use rink_core::chat::{ChatTurn, FunctionCall, text_content, valid_tool_name};
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,45 @@ impl Settings {
 pub(super) struct Text(#[serde(deserialize_with = "text_content")] String);
 
 #[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum UserPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+#[derive(Deserialize)]
+pub(super) struct ImageUrl {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UserContent {
+    Text(String),
+    Parts(Vec<UserPart>),
+}
+
+fn user_content<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<UserPart>, D::Error> {
+    let parts = match UserContent::deserialize(d)? {
+        UserContent::Text(text) => return Ok(vec![UserPart::Text { text }]),
+        UserContent::Parts(parts) => parts,
+    };
+    let mut result = Vec::new();
+    for part in parts {
+        match (result.last_mut(), part) {
+            (Some(UserPart::Text { text }), UserPart::Text { text: next }) => text.push_str(&next),
+            (_, part) => result.push(part),
+        }
+    }
+    if result.is_empty() {
+        result.push(UserPart::Text {
+            text: String::new(),
+        });
+    }
+    Ok(result)
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Message {
     #[serde(alias = "developer")]
@@ -99,7 +139,8 @@ pub(super) enum Message {
         content: Text,
     },
     User {
-        content: Text,
+        #[serde(deserialize_with = "user_content")]
+        content: Vec<UserPart>,
     },
     Assistant {
         content: Option<Text>,
@@ -128,7 +169,12 @@ pub(super) struct ApiFunction {
     pub arguments: String,
 }
 
-pub(super) fn history(messages: &[Message]) -> Result<Vec<ChatTurn<'_>>> {
+pub(super) fn history(
+    messages: &[Message],
+    image_budget: usize,
+) -> Result<(Vec<ChatTurn<'_>>, Vec<Attachment>)> {
+    let mut attachments = Vec::new();
+    let mut remaining = image_budget;
     let mut turns = Vec::with_capacity(messages.len());
     let mut pending = HashMap::new();
     for message in messages {
@@ -151,9 +197,28 @@ pub(super) fn history(messages: &[Message]) -> Result<Vec<ChatTurn<'_>>> {
             pending.is_empty(),
             "missing result for a preceding tool call"
         );
-        turns.push(match message {
+        let turn = match message {
             Message::System { content } => ChatTurn::System(&content.0),
-            Message::User { content } => ChatTurn::User(&content.0),
+            Message::User { content } => {
+                for part in content {
+                    match part {
+                        UserPart::Text { text } => turns.push(ChatTurn::User(text)),
+                        UserPart::ImageUrl { image_url } => {
+                            ensure!(
+                                image_budget > 0,
+                                "the selected model does not support image input"
+                            );
+                            let image = Attachment::from_url(&image_url.url)?;
+                            remaining = remaining
+                                .checked_sub(image.count)
+                                .context("image tokens exceed the model context")?;
+                            turns.push(ChatTurn::UserImage(image.count));
+                            attachments.push(image);
+                        }
+                    }
+                }
+                continue;
+            }
             Message::Assistant {
                 content,
                 tool_calls,
@@ -184,7 +249,8 @@ pub(super) fn history(messages: &[Message]) -> Result<Vec<ChatTurn<'_>>> {
                 }
             }
             Message::Tool { .. } => unreachable!(),
-        });
+        };
+        turns.push(turn);
     }
     ensure!(
         pending.is_empty(),
@@ -193,9 +259,9 @@ pub(super) fn history(messages: &[Message]) -> Result<Vec<ChatTurn<'_>>> {
     ensure!(
         matches!(
             turns.last(),
-            Some(ChatTurn::User(_) | ChatTurn::ToolResults(_))
+            Some(ChatTurn::User(_) | ChatTurn::UserImage(_) | ChatTurn::ToolResults(_))
         ),
         "messages must end with a user message or tool results"
     );
-    Ok(turns)
+    Ok((turns, attachments))
 }

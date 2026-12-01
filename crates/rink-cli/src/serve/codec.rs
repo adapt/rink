@@ -1,3 +1,4 @@
+use super::prompt::Prompt;
 use super::protocol::{ApiFunction, Message, Settings, history};
 use crate::models::Kind;
 use anyhow::{Result, ensure};
@@ -33,12 +34,27 @@ impl Codec {
         }
     }
 
-    pub fn prompt(&self, messages: &[Message], settings: &Settings) -> Result<(Vec<u32>, usize)> {
-        let turns = history(messages)?;
-        match self {
+    pub fn prompt(
+        &self,
+        messages: &[Message],
+        settings: &Settings,
+        context: usize,
+    ) -> Result<Prompt> {
+        let image_budget = if matches!(self, Self::Inkling(_)) {
+            context
+        } else {
+            0
+        };
+        let (turns, attachments) = history(messages, image_budget)?;
+        let (tokens, header) = match self {
             Self::Inkling(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
             Self::Bonsai(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
+        }?;
+        let mut prompt = Prompt::new(tokens, header);
+        if let Self::Inkling(c) = self {
+            prompt.attach(attachments, c.image_token())?;
         }
+        Ok(prompt)
     }
 
     pub fn is_stop(&self, token: u32) -> bool {

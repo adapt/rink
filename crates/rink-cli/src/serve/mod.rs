@@ -1,6 +1,7 @@
 mod auth;
 mod codec;
 mod prefix_cache;
+mod prompt;
 mod protocol;
 mod scheduler;
 #[cfg(test)]
@@ -182,6 +183,7 @@ struct StreamOptions {
     include_usage: bool,
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str, String);
 impl ApiError {
     fn invalid(message: impl ToString) -> Self {
@@ -293,17 +295,16 @@ async fn complete_request(
         )
     })?;
     let codec = app.codec.clone();
-    let ((prompt, header_tokens), settings, permit) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let settings =
-                Settings::new(request.tools, request.tool_choice, request.reasoning_effort)?;
-            let prompt = codec.prompt(&request.messages, &settings)?;
-            Ok((prompt, settings, permit))
-        })
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::invalid)?;
-    let prompt_tokens = prompt.len();
+    let context = app.context;
+    let (prompt, settings, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let settings = Settings::new(request.tools, request.tool_choice, request.reasoning_effort)?;
+        let prompt = codec.prompt(&request.messages, &settings, context)?;
+        Ok((prompt, settings, permit))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::invalid)?;
+    let prompt_tokens = prompt.tokens.len();
     let available = app.context.saturating_sub(prompt_tokens);
     let limit = request
         .max_completion_tokens
@@ -331,7 +332,6 @@ async fn complete_request(
             Job {
                 id: id.to_owned(),
                 prompt,
-                header_tokens,
                 settings,
                 limit,
                 output,
@@ -377,7 +377,7 @@ async fn complete_request(
     while let Some(event) = events.recv().await {
         match event {
             Output::Text(delta) => text.push_str(&delta),
-            Output::Failed(error) => return Err(ApiError::internal(error)),
+            Output::Failed(error) => return Err(error),
             Output::Finished {
                 reason,
                 tokens,
@@ -460,7 +460,7 @@ fn stream_reply(meta: Metadata, events: mpsc::Receiver<Output>, usage: bool) -> 
                 }
                 values
             }
-            Some(Output::Failed(error)) => vec![ApiError::internal(error).body()],
+            Some(Output::Failed(error)) => vec![error.body()],
             None => {
                 let error = ApiError::internal("inference output interrupted");
                 log_error(&meta.id, "stream_delivery", &error.2);

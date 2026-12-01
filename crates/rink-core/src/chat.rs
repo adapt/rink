@@ -43,6 +43,8 @@ pub fn text_content<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 pub enum ChatTurn<'a> {
     System(&'a str),
     User(&'a str),
+    /// One user image in content order, expanded to this many vision tokens.
+    UserImage(usize),
     Assistant {
         text: &'a str,
         calls: Vec<FunctionCall>,

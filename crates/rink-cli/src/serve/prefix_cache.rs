@@ -1,8 +1,6 @@
+use super::prompt::{Prompt, PromptImage};
 use anyhow::Result;
-use rink_core::{
-    MultiSequenceModel,
-    paged_kv::{PAGE_TOKENS, PrefixState},
-};
+use rink_core::{MultiSequenceModel, paged_kv::PrefixState};
 use std::collections::VecDeque;
 
 // The slab already holds the full-attention KV. This budget is for host copies
@@ -12,12 +10,41 @@ const MAX_ENTRIES: usize = 16;
 
 struct Entry {
     tokens: Vec<u32>,
+    images: Vec<PromptImage>,
     state: PrefixState,
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
-        self.state.bytes() + self.tokens.len() * 4
+        self.state.bytes() + key_bytes(&self.tokens, &self.images)
+    }
+}
+
+fn key_bytes(tokens: &[u32], images: &[PromptImage]) -> usize {
+    std::mem::size_of_val(tokens)
+        + std::mem::size_of_val(images)
+        + images.iter().map(|im| im.bytes.len()).sum::<usize>()
+}
+
+fn common_prefix(tokens: &[u32], images: &[PromptImage], prompt: &Prompt) -> usize {
+    let common = tokens
+        .iter()
+        .zip(&prompt.tokens)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut left = images.iter();
+    let mut right = prompt.images.iter();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) => {
+                let start = a.patches.start.min(b.patches.start);
+                if start >= common || a != b {
+                    return common.min(start);
+                }
+            }
+            (Some(im), None) | (None, Some(im)) => return common.min(im.patches.start),
+            (None, None) => return common,
+        }
     }
 }
 
@@ -51,20 +78,14 @@ impl PrefixCache {
     pub fn prepare(
         &mut self,
         model: &mut impl MultiSequenceModel,
-        tokens: &[u32],
-        header: usize,
+        prompt: &Prompt,
     ) -> Result<Plan> {
         // Leave a suffix to produce logits, even on a repeated identical prompt.
-        let last = tokens.len().saturating_sub(1) / PAGE_TOKENS * PAGE_TOKENS;
+        let last = prompt.checkpoint(prompt.tokens.len().saturating_sub(1));
         let mut shared = 0;
         let mut matches = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
-            let common = entry
-                .tokens
-                .iter()
-                .zip(tokens)
-                .take_while(|(a, b)| a == b)
-                .count();
+            let common = common_prefix(&entry.tokens, &entry.images, prompt);
             shared = shared.max(common);
             if common == entry.tokens.len() && common <= last {
                 matches.push((common, index));
@@ -83,9 +104,9 @@ impl PrefixCache {
         // Keep the stable system/tools, a boundary learned from diverging
         // requests, and the history just before generation. No per-page copies
         // of the model's private state on long prompts.
-        let mut checkpoints: Vec<_> = [header, shared, last]
+        let mut checkpoints: Vec<_> = [prompt.header_tokens, shared, last]
             .into_iter()
-            .map(|n| n.min(last) / PAGE_TOKENS * PAGE_TOKENS)
+            .map(|n| prompt.checkpoint(n.min(last)))
             .filter(|&n| n > cached)
             .collect();
         checkpoints.sort_unstable();
@@ -96,16 +117,31 @@ impl PrefixCache {
         })
     }
 
-    pub fn record(&mut self, model: &mut impl MultiSequenceModel, tokens: &[u32]) -> Result<()> {
-        let Some(state) = model.snapshot_prefix(CACHE_BYTES.saturating_sub(tokens.len() * 4))?
-        else {
+    pub fn record(
+        &mut self,
+        model: &mut impl MultiSequenceModel,
+        prompt: &Prompt,
+        end: usize,
+    ) -> Result<()> {
+        let tokens = &prompt.tokens[..end];
+        let count = prompt.images.partition_point(|im| im.patches.end <= end);
+        let images = &prompt.images[..count];
+        let Some(budget) = CACHE_BYTES.checked_sub(key_bytes(tokens, images)) else {
             return Ok(());
         };
-        if let Some(index) = self.entries.iter().position(|e| e.tokens == tokens) {
+        let Some(state) = model.snapshot_prefix(budget)? else {
+            return Ok(());
+        };
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|e| e.tokens == tokens && e.images == images)
+        {
             self.bytes -= self.entries.remove(index).unwrap().bytes();
         }
         let entry = Entry {
             tokens: tokens.to_vec(),
+            images: images.to_vec(),
             state,
         };
         let bytes = entry.bytes();
@@ -119,5 +155,40 @@ impl PrefixCache {
         self.bytes += bytes;
         self.entries.push_back(entry);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn image_checkpoints_require_identical_attachments_and_never_split_an_encoder_pass() {
+        let first = PromptImage {
+            patches: 105..152,
+            bytes: vec![1].into(),
+        };
+        let second = PromptImage {
+            patches: 234..320,
+            bytes: vec![2].into(),
+        };
+        let mut prompt = Prompt::new(vec![1; 500], 0);
+        prompt.images = vec![first.clone(), second.clone()];
+        let tokens = &prompt.tokens;
+        assert_eq!(
+            common_prefix(tokens, &[first.clone(), second.clone()], &prompt),
+            500
+        );
+        let changed = PromptImage {
+            bytes: vec![3].into(),
+            ..second
+        };
+        assert_eq!(
+            common_prefix(tokens, &[first.clone(), changed], &prompt),
+            234
+        );
+        assert_eq!(common_prefix(tokens, &[first], &prompt), 234);
+        assert_eq!(common_prefix(&tokens[..100], &[], &prompt), 100);
+        assert_eq!(prompt.checkpoint(300), 0);
+        assert_eq!(prompt.checkpoint(390), 384);
     }
 }

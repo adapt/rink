@@ -253,6 +253,7 @@ impl Codec {
         for turn in turns {
             match turn {
                 ChatTurn::System(_) => bail!("Bonsai expects a system message at the start"),
+                ChatTurn::UserImage(_) => bail!("Bonsai does not support images"),
                 ChatTurn::User(text) => self.message(&mut out, "user", text)?,
                 ChatTurn::Assistant { text, calls } => {
                     self.assistant(&mut out, 0.0)?;

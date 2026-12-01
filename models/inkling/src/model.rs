@@ -1687,6 +1687,14 @@ impl<A: Accelerator> Inkling<A> {
         self.prefill_image_greedy_with_progress(tokens, image, |_| {})
     }
 
+    /// Append image features to the selected sequence without sampling a token.
+    pub fn prefill_image_prefix(&mut self, tokens: &[u32], image: &Image) -> Result<()> {
+        self.prefill_image_hidden(tokens, image, &mut |_| {})?;
+        self.device.synchronize()?;
+        self.sequences[self.active].failed = false;
+        Ok(())
+    }
+
     /// Append an image prompt and report loading, encoding and prefill progress.
     pub fn prefill_image_greedy_with_progress(
         &mut self,

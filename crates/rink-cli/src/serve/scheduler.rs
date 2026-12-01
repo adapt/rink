@@ -1,10 +1,26 @@
+use super::ApiError;
 use super::codec::{Codec, ReplyDecoder};
 use super::prefix_cache::{Plan, PrefixCache};
+use super::prompt::Prompt;
 use super::protocol::{ApiFunction, Settings};
 use anyhow::{Context, Result};
 use rink_core::MultiSequenceModel;
-use std::{collections::VecDeque, time::Instant};
+use rink_inkling::Image;
+use std::{collections::VecDeque, io::Cursor, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+
+pub(super) trait ServeModel: MultiSequenceModel {
+    fn prefill_image_prefix(&mut self, tokens: &[u32], image: &Image) -> Result<()>;
+}
+
+impl ServeModel for crate::models::loaded::Model {
+    fn prefill_image_prefix(&mut self, tokens: &[u32], image: &Image) -> Result<()> {
+        match self {
+            Self::Inkling(model) => model.prefill_image_prefix(tokens, image),
+            Self::Bonsai(_) => anyhow::bail!("the selected model does not support image input"),
+        }
+    }
+}
 
 pub(super) enum Output {
     Text(String),
@@ -13,13 +29,12 @@ pub(super) enum Output {
         tokens: usize,
         calls: Vec<ApiFunction>,
     },
-    Failed(String),
+    Failed(ApiError),
 }
 
 pub(super) struct Job {
     pub id: String,
-    pub prompt: Vec<u32>,
-    pub header_tokens: usize,
+    pub prompt: Prompt,
     pub settings: Settings,
     pub limit: usize,
     pub output: mpsc::Sender<Output>,
@@ -39,10 +54,10 @@ struct Active<'a> {
 
 impl Active<'_> {
     /// A tick returns true when the slot can be released. Each tick performs at
-    /// most one prefill chunk or one decode, and never waits for a client.
+    /// most one text chunk, complete image, or decode, and never waits for a client.
     fn advance(
         &mut self,
-        model: &mut impl MultiSequenceModel,
+        model: &mut impl ServeModel,
         slot: usize,
         chunk: usize,
         codec: &Codec,
@@ -55,16 +70,25 @@ impl Active<'_> {
         let token = if let Some(previous) = self.last_token {
             model.step_greedy(previous).context("decoding token")?
         } else {
-            let end = self
+            let prompt = &self.job.prompt;
+            let proposed = self
                 .plan
-                .next_end((self.offset + chunk).min(self.job.prompt.len()));
-            let part = &self.job.prompt[self.offset..end];
-            if end < self.job.prompt.len() {
-                model.prefill_prefix(part).context("prefilling prefix")?;
+                .next_end((self.offset + chunk).min(prompt.tokens.len()));
+            let (part, image) = prompt.chunk(self.offset, proposed);
+            let end = self.offset + part.len();
+            if end < prompt.tokens.len() {
+                if let Some(im) = image {
+                    let pixels = Image::read(Cursor::new(&*im.bytes)).map_err(InvalidImage)?;
+                    model
+                        .prefill_image_prefix(part, &pixels)
+                        .context("prefilling image attachment")?;
+                } else {
+                    model.prefill_prefix(part).context("prefilling prefix")?;
+                }
                 self.offset = end;
                 if self.plan.reached(end) {
                     // A checkpoint is optional. Capture reads only completed state.
-                    if let Err(error) = cache.record(model, &self.job.prompt[..end]) {
+                    if let Err(error) = cache.record(model, &self.job.prompt, end) {
                         eprintln!(
                             "{}",
                             serde_json::json!({"event":"prefix_snapshot_skipped","request_id":self.job.id,"error":format!("{error:#}")})
@@ -137,10 +161,19 @@ impl Active<'_> {
     }
 }
 
+#[derive(Debug)]
+struct InvalidImage(anyhow::Error);
+impl std::fmt::Display for InvalidImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid image_url attachment: {:#}", self.0)
+    }
+}
+impl std::error::Error for InvalidImage {}
+
 fn advance_slot(
     slot: usize,
     active: &mut Option<Active<'_>>,
-    model: &mut impl MultiSequenceModel,
+    model: &mut impl ServeModel,
     chunk: usize,
     codec: &Codec,
     cache: &mut PrefixCache,
@@ -156,11 +189,16 @@ fn advance_slot(
                 "{}",
                 serde_json::json!({
                     "event":"request_error", "request_id":chat.job.id, "stage":"inference",
-                    "slot":slot, "prompt_tokens":chat.job.prompt.len(), "cached_tokens":chat.plan.cached,
+                    "slot":slot, "prompt_tokens":chat.job.prompt.tokens.len(), "cached_tokens":chat.plan.cached,
                     "processed_tokens":chat.offset, "completion_tokens":chat.generated, "error":message
                 })
             );
-            let _ = chat.job.output.try_send(Output::Failed(message));
+            let error = if error.is::<InvalidImage>() {
+                ApiError::invalid(message)
+            } else {
+                ApiError::internal(message)
+            };
+            let _ = chat.job.output.try_send(Output::Failed(error));
         }
     }
     *active = None;
@@ -169,7 +207,7 @@ fn advance_slot(
 }
 
 pub(super) fn run(
-    model: &mut impl MultiSequenceModel,
+    model: &mut impl ServeModel,
     codec: &Codec,
     mut jobs: mpsc::Receiver<Submission>,
     slots: usize,
@@ -216,11 +254,11 @@ pub(super) fn run(
                 break;
             }
             while let Some((job, admitted)) = waiting.pop_front() {
-                match model.reserve_slot(id, job.prompt.len() + job.limit) {
+                match model.reserve_slot(id, job.prompt.tokens.len() + job.limit) {
                     Ok(()) => {
                         let plan = model
                             .select_slot(id)
-                            .and_then(|()| cache.prepare(model, &job.prompt, job.header_tokens));
+                            .and_then(|()| cache.prepare(model, &job.prompt));
                         let plan = match plan {
                             Ok(plan) => plan,
                             Err(error) => {
