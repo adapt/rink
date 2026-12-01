@@ -23,8 +23,18 @@ DEV void bf_product(float (&result)[4], const uint (&a)[4], uint b0, uint b1) {
         : "=f"(result[0]), "=f"(result[1]), "=f"(result[2]), "=f"(result[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-struct __align__(16) PromptOperands {
-    uint high[32][36], low[32][36], tail[32][36], weight[64][36];
+struct __align__(16) PromptActivations {
+    uint high[32][36], low[32][36], tail[32][36];
+};
+struct Mxfp8Tile : PromptActivations {
+    uint weight[64][36];
+};
+template <bool Nvfp4> struct PromptTile { using Type = Mxfp8Tile; };
+template <> struct PromptTile<true> { using Type = PromptActivations; };
+struct Nvfp4Weights {
+    uint2 codes[2];
+    uint scales[2];
+    const uint* pairs;
 };
 DEV void prompt_load_a(uint (&fragment)[4], const uint* row) {
     uint address = __cvta_generic_to_shared(row);
@@ -40,8 +50,25 @@ DEV void prompt_load_b(uint& first, uint& second, const uint* row) {
                  : "r"(address)
                  : "memory");
 }
-template <uint M> DEV void prompt_matmul(const PromptOperands& operands, float (&sums)[2][2][4]) {
-    uint warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+DEV void prompt_weight_pair(const Mxfp8Tile& tile, uint n, uint k, uint& b0, uint& b1) {
+    uint lane = threadIdx.x % 32, row = 16 * (threadIdx.x / 32) + 8 * n + lane % 8;
+    prompt_load_b(b0, b1, &tile.weight[row][k + 4 * ((lane / 8) % 2)]);
+}
+DEV void prompt_weight_pair(const Nvfp4Weights& weights, uint n, uint k, uint& b0, uint& b1) {
+    // Four lanes read consecutive 16-weight groups of one output row.
+    // Broadcast the group for this K tile, then unpack each lane's two pairs.
+    uint lane = threadIdx.x % 32, owner = (lane & ~3u) + k / 8;
+    uint first = __shfl_sync(0xffffffff, weights.codes[n].x, owner);
+    uint second = __shfl_sync(0xffffffff, weights.codes[n].y, owner);
+    const uint* table = weights.pairs + 256 * __shfl_sync(0xffffffff, weights.scales[n], owner);
+    uint shift = 8 * (lane % 4);
+    b0 = table[(first >> shift) & 255];
+    b1 = table[(second >> shift) & 255];
+}
+template <uint M, class Weights>
+DEV void prompt_matmul(const PromptActivations& operands, const Weights& weights,
+                       float (&sums)[2][2][4]) {
+    uint lane = threadIdx.x % 32;
 #pragma unroll
     for (uint k = 0; k < 32; k += 8) {
         uint high[2][4], low[2][4], tail[2][4];
@@ -54,8 +81,8 @@ template <uint M> DEV void prompt_matmul(const PromptOperands& operands, float (
         }
 #pragma unroll
         for (uint n = 0; n < 2; n++) {
-            uint r = 16 * warp + 8 * n + lane % 8, b0, b1;
-            prompt_load_b(b0, b1, &operands.weight[r][k + 4 * ((lane / 8) % 2)]);
+            uint b0, b1;
+            prompt_weight_pair(weights, n, k, b0, b1);
 #pragma unroll
             for (uint m = 0; m < M / 16; m++) {
                 float main[4], residual[4], tail_product[4];
@@ -68,10 +95,10 @@ template <uint M> DEV void prompt_matmul(const PromptOperands& operands, float (
         }
     }
 }
-template <uint M, uint Cols, bool Nvfp4, bool Down, class P>
+template <uint M, uint Cols, bool Nvfp4, bool Down, class P, class Tile>
 DEV void cuda_routed_tile(float* out, const uchar* w, const uchar* scales, const float* factors,
                           const uint* x, const uint* groups, const uint* pairs, const P& p,
-                          PromptOperands& operands, uint expert, uint first) {
+                          Tile& operands, uint expert, uint first) {
     constexpr uint Rows = 2304, N = 64;
     uint row0 = blockIdx.x % (Rows / N) * N, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const uint* list = groups + expert * (p.u[5] + 1);
@@ -83,6 +110,16 @@ DEV void cuda_routed_tile(float* out, const uchar* w, const uchar* scales, const
     const uint tid = threadIdx.x;
     float sums[2][2][4] = {};
     for (uint base = 0; base < Cols; base += K) {
+        Nvfp4Weights packed;
+        if constexpr (Nvfp4) {
+            packed.pairs = pairs;
+            for (uint n = 0; n < 2; n++) {
+                uint row = expert * Rows + row0 + 16 * warp + 8 * n + g;
+                uint offset = row * Cols + base + 16 * t;
+                packed.codes[n] = *reinterpret_cast<const uint2*>(w + offset / 2);
+                packed.scales[n] = scales[offset / 16];
+            }
+        }
         // Each half-warp reads an entire 64-element activation row.
         for (uint i = tid * 4; i < M * K; i += 128 * 4) {
             uint r = i / K, k = i % K, s = r < count ? list[first + r + 1] : 0;
@@ -96,14 +133,9 @@ DEV void cuda_routed_tile(float* out, const uchar* w, const uchar* scales, const
             *reinterpret_cast<uint2*>(&operands.tail[r][k / 2]) =
                 *reinterpret_cast<const uint2*>(input + 2 * stride);
         }
-        for (uint i = tid * 8; i < N * K; i += 128 * 8) {
-            uint r = i / K, k = i % K, idx = (expert * Rows + row0 + r) * Cols + base + k;
-            if (Nvfp4) {
-                uint codes = *reinterpret_cast<const uint*>(w + idx / 2);
-                const uint* table = pairs + uint(scales[idx / 16]) * 256;
-                for (uint j = 0; j < 4; j++)
-                    operands.weight[r][k / 2 + j] = table[(codes >> (8 * j)) & 255];
-            } else {
+        if constexpr (!Nvfp4) {
+            for (uint i = tid * 8; i < N * K; i += 128 * 8) {
+                uint r = i / K, k = i % K, idx = (expert * Rows + row0 + r) * Cols + base + k;
                 uint2 codes = *reinterpret_cast<const uint2*>(w + idx);
                 float scale = scale8(scales[idx / 32]);
                 for (uint j = 0; j < 4; j++) {
@@ -114,7 +146,10 @@ DEV void cuda_routed_tile(float* out, const uchar* w, const uchar* scales, const
             }
         }
         __syncthreads();
-        prompt_matmul<M>(operands, sums);
+        if constexpr (Nvfp4)
+            prompt_matmul<M>(operands, packed, sums);
+        else
+            prompt_matmul<M>(operands, operands, sums);
         __syncthreads();
     }
     float factor = Nvfp4 ? factors[expert] : 1.f;
@@ -132,7 +167,8 @@ template <uint Cols, bool Nvfp4, bool Down, class P>
 DEV void cuda_routed_prefill(float* out, const uchar* w, const uchar* scales, const float* factors,
                              const uint* x, const uint* groups, const uint* tiles,
                              const uint* pairs, const P& p) {
-    __shared__ PromptOperands operands;
+    using Tile = typename PromptTile<Nvfp4>::Type;
+    __shared__ Tile operands;
     uint tile = blockIdx.x / 36;
     if (tile >= tiles[0])
         return;
@@ -143,4 +179,35 @@ DEV void cuda_routed_prefill(float* out, const uchar* w, const uchar* scales, co
     else
         cuda_routed_tile<32, Cols, Nvfp4, Down>(out, w, scales, factors, x, groups, pairs, p,
                                                 operands, expert, first);
+}
+
+DEV float weight(const uchar*, uint, uint);
+// One warp owns an 8 x 8 tile of tokens and channels. Load both gate
+// projections directly in tensor-core operand order.
+template <class P>
+DEV void cuda_controller(float* out, const float* x, const float* msg, const float* low,
+                         const uchar* forget, const uchar* gain, const P& p) {
+    uint width = p.u[0], rank = p.u[1], tiles = (width + 7) / 8;
+    uint lane = threadIdx.x % 32, row = blockIdx.x % tiles * 8, token = blockIdx.x / tiles * 8;
+    uint input_row = token + lane / 4, weight_row = row + lane / 4;
+    simdgroup_float8x8 f = {}, g = {};
+    for (uint k = 0; k < rank; k += 8) {
+        simdgroup_float8x8 a, fw, gw;
+        for (uint j = 0; j < 2; j++) {
+            uint col = k + lane % 4 + j * 4;
+            a.a[j] = input_row < p.u[4] && col < rank ? low[input_row * rank + col] : 0.f;
+            bool valid = weight_row < width && col < rank;
+            fw.b[j] = valid ? weight(forget, weight_row * rank + col, p.u[2]) : 0.f;
+            gw.b[j] = valid ? weight(gain, weight_row * rank + col, p.u[3]) : 0.f;
+        }
+        simdgroup_multiply_accumulate(f, a, fw, f);
+        simdgroup_multiply_accumulate(g, a, gw, g);
+    }
+    for (uint j = 0; j < 2; j++) {
+        uint col = row + 2 * (lane % 4) + j;
+        if (input_row < p.u[4] && col < width) {
+            uint i = input_row * width + col;
+            out[i] = (1.f - tanh(f.c[j])) * x[i] + tanh(g.c[j]) * msg[i];
+        }
+    }
 }

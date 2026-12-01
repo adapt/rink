@@ -232,6 +232,9 @@ kernel void controller_matvec(device float* y [[buffer(0)]], device const float*
 }
 // Same buffers and dimensions as controller_matvec; 8x8 batched projection tiles.
 kernel void controller_matmul(device float* y [[buffer(0)]], device const float* x [[buffer(1)]], device const float* msg [[buffer(2)]], device const float* low [[buffer(3)]], device const uchar* forget [[buffer(4)]], device const uchar* gain [[buffer(5)]], constant Params& p [[buffer(15)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+#ifdef RINK_CUDA
+    cuda_controller(y,x,msg,low,forget,gain,p);
+#else
     threadgroup float a[256],f[256],g[256],rf[64],rg[64];uint tiles=(p.u[0]+7)/8,row=(group%tiles)*8,token=(group/tiles)*8;
     simdgroup_float8x8 sf=make_filled_simdgroup_matrix<float,8,8>(0.f),sg=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for(uint base=0;base<p.u[1];base+=32){
@@ -243,6 +246,7 @@ kernel void controller_matmul(device float* y [[buffer(0)]], device const float*
     }
     simdgroup_store(sf,rf,8);simdgroup_store(sg,rg,8);threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=lane;i<64;i+=32){uint t=token+i/8,r=row+i%8;if(t<p.u[4] && r<p.u[0]){uint j=t*p.u[0]+r;y[j]=(1.f-tanh(rf[i]))*x[j]+tanh(rg[i])*msg[j];}}
+#endif
 }
 // Same ABI as concat_norm, with 256 threads per token for wide controller inputs.
 kernel void concat_norm_parallel(device float* y [[buffer(0)]], device const float* x [[buffer(1)]], device const float* msg [[buffer(2)]], constant Params& p [[buffer(15)]], uint token [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {

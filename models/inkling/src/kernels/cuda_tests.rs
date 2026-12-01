@@ -162,3 +162,105 @@ fn split_bf16_dense_projection_preserves_activation_residuals_and_offset() -> Re
     assert!(result.next().unwrap().is_nan());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn nvfp4_prompt_tiles_gather_the_right_weights_and_routed_slots() -> Result<()> {
+    let mut dev = Cuda::new()?;
+    let kernels = Kernels::compile(&mut dev)?;
+    let (batch, top, rows) = (35usize, 8usize, 2304usize);
+    let counts = [15usize, 33];
+    let slot = |expert: usize, i: usize| top * ((11 * i + 3) % batch) + expert;
+    let mut groups = vec![0u32; counts.len() * (batch + 1)];
+    for (expert, &count) in counts.iter().enumerate() {
+        let group = &mut groups[expert * (batch + 1)..];
+        group[0] = count as u32;
+        for i in 0..count {
+            group[i + 1] = slot(expert, i) as u32;
+        }
+    }
+    let groups = dev.upload(bytemuck::cast_slice(&groups))?;
+    let tiles = dev.upload(bytemuck::cast_slice(&[3u32, 0, 0, 1, 0, 1, 32]))?;
+    let factors = dev.upload(bytemuck::cast_slice(&[0.5f32, 2.]))?;
+    let pairs = dev.allocate(65536 * 4)?;
+    // SAFETY: each thread initializes one entry of the packed weight table.
+    unsafe {
+        kernels.run(
+            &mut dev,
+            "nvfp4_packed_pairs",
+            &[&pairs],
+            Params::default(),
+            65536,
+            128,
+        )?
+    };
+    for (down, cols) in [(false, 2304), (true, 1152)] {
+        let elements = counts.len() * rows * cols;
+        let codes: Vec<u8> = (0..elements / 2)
+            .map(|i| (i * 37 + i / 11 + i / cols) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..elements / 16).map(|i| [48, 56, 64][i % 3]).collect();
+        let inputs: Vec<_> = (0..batch * cols * if down { top } else { 1 })
+            .map(|i| ((i * 3 % 31) as f32 - 15.) / 8.)
+            .collect();
+        let w = dev.upload(&codes)?;
+        let scale = dev.upload(&scales)?;
+        let x = dev.upload(bytemuck::cast_slice(&inputs))?;
+        let split = dev.allocate(inputs.len() * 6)?;
+        let out = dev.upload(bytemuck::cast_slice(&vec![f32::NAN; batch * top * rows]))?;
+        let kernel = if down {
+            "expert_cuda_nvfp4_down"
+        } else {
+            "expert_cuda_nvfp4_up"
+        };
+        // SAFETY: the three tiles cover two distinct experts. Every listed slot belongs
+        // to the input batch and the output has room for all eight routes per token.
+        unsafe {
+            kernels.run(
+                &mut dev,
+                "dense_split_bf16",
+                &[&split, &x],
+                Params::new(&[inputs.len(), 0], &[]),
+                inputs.len() / 2,
+                128,
+            )?;
+            kernels.run(
+                &mut dev,
+                kernel,
+                &[&out, &w, &scale, &factors, &split, &groups, &tiles, &pairs],
+                Params::new(&[rows, cols, top, 0, usize::from(down), batch], &[]),
+                3 * (rows / 64) * 128,
+                128,
+            )?;
+        }
+        let bytes = dev.read(&out)?;
+        let value = |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+        for (expert, &count) in counts.iter().enumerate() {
+            for i in 0..count {
+                let slot = slot(expert, i);
+                let input = if down { slot } else { slot / top } * cols;
+                for row in [0, 7, 8, 15, 16, 31, 63, 64, 127, 128, 1151, 2303] {
+                    let base = (expert * rows + row) * cols;
+                    let mut sum = 0.;
+                    for k in 0..cols {
+                        let j = base + k;
+                        let nibble = (codes[j / 2] >> (4 * (j % 2))) & 15;
+                        let level = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(nibble & 7)];
+                        let scale = [0.5, 1., 2.][(j / 16) % 3];
+                        sum +=
+                            inputs[input + k] * level * scale * if nibble < 8 { 1. } else { -1. };
+                    }
+                    assert_eq!(
+                        value(slot * rows + row),
+                        sum * [0.5, 2.][expert],
+                        "{kernel} slot {slot} row {row}"
+                    );
+                }
+            }
+        }
+        for token in 0..batch {
+            assert!(value((token * top + 2) * rows).is_nan());
+        }
+    }
+    Ok(())
+}

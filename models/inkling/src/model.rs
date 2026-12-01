@@ -598,7 +598,7 @@ impl<A: Accelerator> Inkling<A> {
         // Each shard repeats the small score reduction, then owns disjoint
         // output channels. This exposes parallel work without splitting sums.
         // Prompt batches already provide parallelism, so use fewer shards.
-        let shards = n.div_ceil(256).min(if self.batch < 8 { 8 } else { 4 });
+        let shards = prefill::block_read_shards(self.device.kind(), self.batch, n);
         self.run(
             "block_read_prefetch",
             &[&y, &blocks.buffer, live, &q],

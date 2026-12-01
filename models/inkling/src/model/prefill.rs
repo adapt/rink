@@ -1,5 +1,14 @@
 use rink_core::AcceleratorKind;
 
+pub(super) fn block_read_shards(backend: AcceleratorKind, batch: usize, width: usize) -> usize {
+    let limit = match (backend, batch) {
+        (_, 0..8) => 8,
+        (AcceleratorKind::Cuda, 128..) => 1,
+        _ => 4,
+    };
+    width.div_ceil(256).min(limit)
+}
+
 pub(super) struct GroupedProjection {
     pub kernel: &'static str,
     pub row_tile: usize,
