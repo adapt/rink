@@ -29,6 +29,7 @@ pub(super) struct Params {
     pub routed_scale: f32,
     pub routed_input: i32,
     pub thinking: i32,
+    pub layer: i32,
 }
 pub(super) struct Kernels(HashMap<&'static str, CudaKernel>);
 impl Kernels {
@@ -41,11 +42,16 @@ impl Kernels {
         };
         let mut kernels = HashMap::new();
         for name in [
+            "pack_experts",
             "embed",
             "input_norm",
             "boundary",
+            "residual_coefficients",
             "relu2",
             "prepare_qkv",
+            "decode_qkv",
+            "decode_attention",
+            "decode_merge",
             "attention",
             "attention_tile",
             "merge_attention",

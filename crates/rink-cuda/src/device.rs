@@ -55,6 +55,13 @@ pub struct CudaBuffer {
     ptr: u64,
     len: usize,
 }
+impl CudaBuffer {
+    /// Address for device-side pointer tables on this buffer’s owning GPU.
+    /// The address is valid while the allocation is alive.
+    pub fn device_address(&self) -> u64 {
+        self.ptr
+    }
+}
 impl Buffer for CudaBuffer {
     fn byte_len(&self) -> usize {
         self.len
@@ -94,6 +101,7 @@ pub struct CudaKernel {
 
 pub struct Cuda {
     blas: Option<CudaBlas>,
+    blas_workspace: Option<CudaBuffer>,
     // Keep a bounded cache for the two default serving slots. Other slots
     // can reuse either entry after all bindings and launch parameters update.
     graphs: [Option<Graph>; 2],
@@ -150,6 +158,7 @@ impl Cuda {
         };
         Ok(Self {
             blas,
+            blas_workspace: None,
             graphs: [None, None],
             recording: None,
             commands: Vec::new(),
@@ -603,5 +612,7 @@ unsafe impl Accelerator for Cuda {
     }
 }
 
+mod capture;
+pub use capture::{CapturedGraph, StreamCapture};
 mod collective;
 pub use collective::Collective;

@@ -9,7 +9,7 @@ use rink_core::{
     checkpoint::Checkpoint,
     paged_kv::{Layout, PAGE_TOKENS, PagePool, PrefixState},
 };
-use rink_cuda::{Collective, Cuda, CudaBuffer as B};
+use rink_cuda::{CapturedGraph, Collective, Cuda, CudaBuffer as B};
 use std::path::Path;
 
 const MAX_PARTS: usize = 64;
@@ -48,7 +48,7 @@ impl Scratch {
         let route_rows = b * c.num_experts_per_tok;
         let mut alloc = |bytes| unsafe { gpu.allocate_uninitialized(bytes) };
         Ok(Self {
-            ids: alloc(4 * b)?,
+            ids: alloc((4 * b).max(8 * (3 + 2 * c.num_hidden_layers)))?,
             residual: alloc(4 * b * h)?,
             x: alloc(2 * b * h)?,
             qkv: alloc(4 * b * (q + 2 * kv) * 128)?,
@@ -62,7 +62,7 @@ impl Scratch {
             routes: alloc(4 * route_rows)?,
             weights: alloc(4 * route_rows)?,
             bins: alloc(4 * (c.num_experts / n) * (b + 1))?,
-            tiles: alloc(4 * (1 + 2 * (route_rows.div_ceil(16) + c.num_experts / n)))?,
+            tiles: alloc(4 * (1 + 2 * (route_rows.div_ceil(64) + c.num_experts / n)))?,
             mx_input: alloc(2 * b * h)?,
             expert_up: alloc(2 * route_rows * c.moe_intermediate_size)?,
             expert_down: alloc(2 * route_rows * h)?,
@@ -74,8 +74,28 @@ struct Slot {
     capacity: usize,
     ring: usize,
     local: Vec<Option<(B, B)>>,
+    decode_state: Vec<u64>,
+}
+#[derive(Clone, Copy)]
+enum Stage {
+    Attention,
+    FeedForward,
+}
+#[derive(Default)]
+struct LayerGraphs {
+    attention: [Option<CapturedGraph>; 2],
+    ffn: Option<CapturedGraph>,
+}
+impl LayerGraphs {
+    fn entry(&mut self, stage: Stage, parts: usize) -> &mut Option<CapturedGraph> {
+        match stage {
+            Stage::Attention => &mut self.attention[usize::from(parts > 8)],
+            Stage::FeedForward => &mut self.ffn,
+        }
+    }
 }
 struct Rank {
+    decode_graphs: Option<Vec<LayerGraphs>>,
     gpu: Cuda,
     w: Weights,
     k: Kernels,
@@ -141,8 +161,19 @@ impl Ergo {
         let mut ranks = Vec::new();
         for (i, mut gpu) in devices.into_iter().enumerate() {
             eprintln!("Loading Ergo rank {}/{} on {}", i + 1, n, gpu.name());
-            let w = Weights::load(&mut gpu, &checkpoint, &c, i, n)?;
+            let decode_graphs = match gpu.prepare_blas_capture() {
+                Ok(()) => Some(
+                    (0..c.num_hidden_layers)
+                        .map(|_| LayerGraphs::default())
+                        .collect(),
+                ),
+                Err(error) => {
+                    eprintln!("Ergo using eager launches on rank {i}: {error:#}");
+                    None
+                }
+            };
             let k = Kernels::load(&mut gpu)?;
+            let w = Weights::load(&mut gpu, &checkpoint, &k, &c, i, n)?;
             let s = Scratch::new(&mut gpu, &c, batch, n, context)?;
             let pool = PagePool::new(
                 &mut gpu,
@@ -152,6 +183,7 @@ impl Ergo {
             let width = c.vocab_size / n;
             let special = gpu.upload(&special[i * width..(i + 1) * width])?;
             ranks.push(Rank {
+                decode_graphs,
                 special,
                 gpu,
                 w,
@@ -305,7 +337,14 @@ impl Ergo {
             .collect();
         for (r, &p) in self.ranks.iter_mut().zip(&params) {
             r.pool.grow(&mut r.gpu, slot, pos + rows)?;
-            r.gpu.write(&r.s.ids, 0, bytemuck::cast_slice(tokens))?;
+            if rows == 1 {
+                let state = &mut r.slots[slot].as_mut().unwrap().decode_state;
+                state[0] = (pos as u64) << 32 | u64::from(tokens[0]);
+                state[2] = r.pool.table(slot).device_address();
+                r.gpu.write(&r.s.ids, 0, bytemuck::cast_slice(state))?;
+            } else {
+                r.gpu.write(&r.s.ids, 0, bytemuck::cast_slice(tokens))?;
+            }
             r.k.launch(
                 &mut r.gpu,
                 "embed",
@@ -328,47 +367,19 @@ impl Ergo {
         }
         for i in 0..self.c.num_hidden_layers {
             for (r, &p) in self.ranks.iter_mut().zip(&params) {
-                r.attention(&self.c, slot, i, p)?;
+                r.run_stage(&self.c, slot, i, p, Stage::Attention)?;
             }
             self.reduce(|s| &s.branch, rows * h)?;
             for (r, &p) in self.ranks.iter_mut().zip(&params) {
-                r.ffn(&self.c, i, p)?;
+                r.run_stage(&self.c, slot, i, p, Stage::FeedForward)?;
             }
             // Routed and shared branches occupy adjacent rows. One NVLink collective
             // supplies both complete vectors for their separate normalizations.
             let branches = if i >= self.c.num_dense_blocks { 2 } else { 1 };
             self.reduce(|s| &s.branch, branches * rows * h)?;
-            for (r, &p) in self.ranks.iter_mut().zip(&params) {
-                let l = &r.w.layers[i];
-                let s = &r.s;
-                if let Some(e) = &l.experts {
-                    let shared = s.branch.view(rows * h * 4, rows * h * 4)?;
-                    r.k.launch(
-                        &mut r.gpu,
-                        "shared_add",
-                        &[&s.branch, &shared, &e.shared_scale],
-                        p,
-                        rows * 256,
-                        256,
-                    )?;
-                }
-                let next = r.w.layers.get(i + 1).map_or(&r.w.norm, |l| &l.input_norm);
-                r.k.launch(
-                    &mut r.gpu,
-                    "boundary",
-                    &[
-                        &s.residual,
-                        &s.x,
-                        &s.branch,
-                        &l.post_norm,
-                        &l.ffn_gate,
-                        next,
-                    ],
-                    p,
-                    rows * 256,
-                    256,
-                )?;
-            }
+        }
+        for (r, &p) in self.ranks.iter_mut().zip(&params) {
+            r.post_ffn(self.c.num_hidden_layers - 1, p)?;
         }
         if head {
             for (r, &p) in self.ranks.iter_mut().zip(&params) {
@@ -415,7 +426,8 @@ impl Rank {
     ) -> Result<()> {
         let count = p.rows as usize * p.topk as usize;
         if grouped {
-            let blocks = (count.div_ceil(16) + p.local_experts as usize) * (p.output as usize / 32);
+            let blocks =
+                (count.div_ceil(64) + p.local_experts as usize) * (p.output as usize).div_ceil(64);
             k.launch(
                 gpu,
                 if up { "grouped_up" } else { "grouped_down" },
@@ -430,78 +442,218 @@ impl Rank {
                 if up { "expert_up" } else { "expert_down" },
                 &[out, input, w, scales, &s.routes],
                 p,
-                count * p.output as usize * 32,
+                count * (p.output as usize / 8) * 256,
                 256,
             )
         }
     }
-    fn attention(&mut self, c: &Config, slot: usize, i: usize, mut p: Params) -> Result<()> {
+    fn attention(
+        &mut self,
+        c: &Config,
+        slot: usize,
+        i: usize,
+        mut p: Params,
+        grid_parts: usize,
+    ) -> Result<()> {
         let l = &self.w.layers[i];
         let s = &self.s;
         let rows = p.rows as usize;
         let h = c.hidden_size;
         let q = p.heads as usize * 128;
-        let state = self.slots[slot].as_ref().unwrap();
-        let (keys, values) = if c.global(i) {
-            unsafe { self.pool.layer(&mut self.gpu, i)? }
-        } else {
+        p.layer = i as i32;
+        if !c.global(i) {
             p.window = c.local_attention_window as i32;
-            p.ring = state.ring as i32;
-            state.local[i].as_ref().unwrap().clone()
-        };
-        let table = self.pool.table(slot);
-        let heads = (p.heads + 2 * p.kv) as usize;
-        unsafe {
-            self.gpu
-                .bf16_matmul(&s.qkv, &l.qkv, &s.x, [rows, heads * 128, h])?;
         }
-        self.k.launch(
-            &mut self.gpu,
-            "prepare_qkv",
-            &[
-                &s.query, &keys, &values, &s.qkv, &l.q_norm, &l.k_norm, table,
-            ],
-            p,
-            rows * heads * 128,
-            128,
-        )?;
-        let length = if p.window == 0 {
-            p.position + p.rows
-        } else {
-            p.window.min(p.position + p.rows)
-        } as usize;
-        p.parts = length.div_ceil(256).min(MAX_PARTS) as i32;
         p.scale = 128f32.sqrt().recip()
             * if c.global(i) {
                 c.global_attention_scale.unwrap_or(1.)
             } else {
                 1.
             };
-        let threads = rows * q;
-        let (attention_kernel, attention_threads) = if rows >= 16 {
-            ("attention_tile", rows.div_ceil(16) * p.heads as usize * 128)
+        let heads = (p.heads + 2 * p.kv) as usize;
+        unsafe {
+            self.gpu
+                .bf16_matmul(&s.qkv, &l.qkv, &s.x, [rows, heads * 128, h])?;
+        }
+        if rows == 1 {
+            self.k.launch(
+                &mut self.gpu,
+                "decode_qkv",
+                &[&s.query, &s.qkv, &l.q_norm, &l.k_norm, &s.ids],
+                p,
+                heads * 128,
+                128,
+            )?;
+            self.k.launch(
+                &mut self.gpu,
+                "decode_attention",
+                &[&s.partial, &s.query, &s.ids],
+                p,
+                q * grid_parts,
+                128,
+            )?;
+            self.k.launch(
+                &mut self.gpu,
+                "decode_merge",
+                &[&s.attention, &s.partial, &s.ids],
+                p,
+                q,
+                128,
+            )?;
         } else {
-            ("attention", threads)
-        };
-        self.k.launch(
-            &mut self.gpu,
-            attention_kernel,
-            &[&s.partial, &s.query, &keys, &values, table],
-            p,
-            attention_threads * p.parts as usize,
-            128,
-        )?;
-        self.k.launch(
-            &mut self.gpu,
-            "merge_attention",
-            &[&s.attention, &s.partial],
-            p,
-            threads,
-            128,
-        )?;
+            let state = self.slots[slot].as_ref().unwrap();
+            let (keys, values) = if c.global(i) {
+                unsafe { self.pool.layer(&mut self.gpu, i)? }
+            } else {
+                p.ring = state.ring as i32;
+                state.local[i].as_ref().unwrap().clone()
+            };
+            let table = self.pool.table(slot);
+            self.k.launch(
+                &mut self.gpu,
+                "prepare_qkv",
+                &[
+                    &s.query, &keys, &values, &s.qkv, &l.q_norm, &l.k_norm, table,
+                ],
+                p,
+                rows * heads * 128,
+                128,
+            )?;
+            let length = if p.window == 0 {
+                p.position + p.rows
+            } else {
+                p.window.min(p.position + p.rows)
+            } as usize;
+            p.parts = length.div_ceil(256).min(MAX_PARTS) as i32;
+            let threads = rows * q;
+            let (attention_kernel, attention_threads) = if rows >= 16 {
+                ("attention_tile", rows.div_ceil(16) * p.heads as usize * 128)
+            } else {
+                ("attention", threads)
+            };
+            self.k.launch(
+                &mut self.gpu,
+                attention_kernel,
+                &[&s.partial, &s.query, &keys, &values, table],
+                p,
+                attention_threads * p.parts as usize,
+                128,
+            )?;
+            self.k.launch(
+                &mut self.gpu,
+                "merge_attention",
+                &[&s.attention, &s.partial],
+                p,
+                threads,
+                128,
+            )?;
+        }
         unsafe {
             self.gpu
                 .bf16_matmul(&s.branch, &l.output, &s.attention, [rows, h, q])
+        }
+    }
+    fn post_ffn(&mut self, i: usize, p: Params) -> Result<()> {
+        let rows = p.rows as usize;
+        let h = p.hidden as usize;
+        let l = &self.w.layers[i];
+        let s = &self.s;
+        if let Some(e) = &l.experts {
+            let shared = s.branch.view(rows * h * 4, rows * h * 4)?;
+            self.k.launch(
+                &mut self.gpu,
+                "shared_add",
+                &[&s.branch, &shared, &e.shared_scale],
+                p,
+                rows * 256,
+                256,
+            )?;
+        }
+        let next = self
+            .w
+            .layers
+            .get(i + 1)
+            .map_or(&self.w.norm, |l| &l.input_norm);
+        self.k.launch(
+            &mut self.gpu,
+            "boundary",
+            &[
+                &s.residual,
+                &s.x,
+                &s.branch,
+                &l.post_norm,
+                &l.ffn_gate,
+                next,
+            ],
+            p,
+            rows * 256,
+            256,
+        )
+    }
+    fn stage(
+        &mut self,
+        c: &Config,
+        slot: usize,
+        i: usize,
+        p: Params,
+        stage: Stage,
+        parts: usize,
+    ) -> Result<()> {
+        match stage {
+            Stage::Attention => {
+                if i > 0 {
+                    self.post_ffn(i - 1, p)?;
+                }
+                self.attention(c, slot, i, p, parts)
+            }
+            Stage::FeedForward => self.ffn(c, i, p),
+        }
+    }
+    fn run_stage(
+        &mut self,
+        c: &Config,
+        slot: usize,
+        i: usize,
+        p: Params,
+        stage: Stage,
+    ) -> Result<()> {
+        if p.rows != 1 {
+            return self.stage(c, slot, i, p, stage, 0);
+        }
+        let length = if c.global(i) {
+            p.position + 1
+        } else {
+            (p.position + 1).min(c.local_attention_window as i32)
+        };
+        let parts = if length > 8 * 256 { MAX_PARTS } else { 8 };
+        if self.gpu.kernel_stats().is_some() {
+            return self.stage(c, slot, i, p, stage, parts);
+        }
+        let Some(graphs) = &mut self.decode_graphs else {
+            return self.stage(c, slot, i, p, stage, parts);
+        };
+        if let Some(graph) = graphs[i].entry(stage, parts) {
+            // Weights, scratch, and the decode descriptor have permanent addresses.
+            return unsafe { graph.launch(&mut self.gpu) };
+        }
+        let captured = (|| {
+            let capture = self.gpu.begin_stream_capture()?;
+            self.stage(c, slot, i, p, stage, parts)?;
+            capture.finish(&mut self.gpu)
+        })();
+        match captured {
+            Ok(graph) => {
+                unsafe {
+                    graph.launch(&mut self.gpu)?;
+                }
+                *self.decode_graphs.as_mut().unwrap()[i].entry(stage, parts) = Some(graph);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("Ergo using eager launches after CUDA capture failed: {error:#}");
+                self.decode_graphs = None;
+                self.stage(c, slot, i, p, stage, parts)
+            }
         }
     }
     fn ffn(&mut self, c: &Config, i: usize, mut p: Params) -> Result<()> {
@@ -557,8 +709,8 @@ impl Rank {
                 "route",
                 &[&s.routes, &s.weights, &s.logits, &e.bias],
                 p,
-                rows * 256,
-                256,
+                rows * 32,
+                128,
             )?;
             let count = rows * c.num_experts_per_tok;
             p.input = h as i32;
@@ -734,17 +886,24 @@ impl MultiSequenceModel for Ergo {
                     r.slots.resize_with(id + 1, || None);
                 }
                 let mut local = Vec::new();
+                // DecodeState's header contains token/position, ring and page map.
+                // Subsequent words are K/V address pairs in layer order. The slot
+                // owns its local buffers and the resident pool owns the global ones.
+                let mut decode_state = vec![0, ring as u64, 0];
                 for i in 0..c.num_hidden_layers {
-                    local.push(if c.global(i) {
-                        None
+                    let (k, v) = if c.global(i) {
+                        unsafe { r.pool.layer(&mut r.gpu, i)? }
                     } else {
-                        Some((r.gpu.allocate(bytes)?, r.gpu.allocate(bytes)?))
-                    });
+                        (r.gpu.allocate(bytes)?, r.gpu.allocate(bytes)?)
+                    };
+                    decode_state.extend([k.device_address(), v.device_address()]);
+                    local.push((!c.global(i)).then_some((k, v)));
                 }
                 r.slots[id] = Some(Slot {
                     capacity,
                     ring,
                     local,
+                    decode_state,
                 });
             }
             Ok(())

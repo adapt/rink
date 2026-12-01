@@ -1,6 +1,9 @@
-use super::config::Config;
+use super::{
+    config::Config,
+    kernels::{Kernels, Params},
+};
 use anyhow::{Result, ensure};
-use rink_core::{Accelerator, checkpoint::Checkpoint};
+use rink_core::{Accelerator, Buffer, checkpoint::Checkpoint};
 use rink_cuda::{Cuda, CudaBuffer as B};
 use safetensors::{Dtype, tensor::TensorView};
 use std::ops::Range;
@@ -38,6 +41,55 @@ impl Loader<'_> {
             data = &data[self.rank * bytes..(self.rank + 1) * bytes];
         }
         self.gpu.upload(data)
+    }
+    fn expert_projection(
+        &mut self,
+        kernels: &Kernels,
+        name: &str,
+        experts: usize,
+        output: usize,
+        input: usize,
+    ) -> Result<(B, B)> {
+        let weights = self.tensor(name, Dtype::U8, &[experts, output, input / 2], true)?;
+        let scales = self.tensor(
+            &format!("{name}_scale"),
+            Dtype::U8,
+            &[experts, output, input / 32],
+            true,
+        )?;
+        let packed = unsafe { self.gpu.allocate_uninitialized(weights.byte_len())? };
+        let packed_scales = unsafe { self.gpu.allocate_uninitialized(scales.byte_len())? };
+        let params = Params {
+            input: input as i32,
+            output: output as i32,
+            local_experts: (experts / self.ranks) as i32,
+            ..Default::default()
+        };
+        kernels.launch(
+            self.gpu,
+            "pack_experts",
+            &[&packed, &packed_scales, &weights, &scales],
+            params,
+            weights.byte_len() / 4,
+            256,
+        )?;
+        Ok((packed, packed_scales))
+    }
+    fn residual_coefficients(&mut self, kernels: &Kernels, name: &str, hidden: usize) -> Result<B> {
+        let gate = self.vector(name, hidden)?;
+        let coefficients = unsafe { self.gpu.allocate_uninitialized(hidden * 8)? };
+        kernels.launch(
+            self.gpu,
+            "residual_coefficients",
+            &[&coefficients, &gate],
+            Params {
+                hidden: hidden as i32,
+                ..Default::default()
+            },
+            hidden,
+            256,
+        )?;
+        Ok(coefficients)
     }
     fn vector(&mut self, name: &str, width: usize) -> Result<B> {
         self.tensor(name, Dtype::F32, &[width], false)
@@ -179,6 +231,7 @@ impl Weights {
     pub fn load(
         gpu: &mut Cuda,
         checkpoint: &Checkpoint,
+        kernels: &Kernels,
         c: &Config,
         rank: usize,
         ranks: usize,
@@ -214,23 +267,17 @@ impl Weights {
             )?;
             let (e, m) = (c.num_experts, c.moe_intermediate_size);
             let experts = if moe {
+                let (up, up_scales) =
+                    l.expert_projection(kernels, "feed_forward.up_proj", e, m, h)?;
+                let (down, down_scales) =
+                    l.expert_projection(kernels, "feed_forward.down_proj", e, h, m)?;
                 Some(Experts {
                     gate: l.matrix("feed_forward.gate_kernel", [h, e], true, 0..e, 0..h)?,
                     bias: l.vector("feed_forward.router_bias", e)?,
-                    up: l.tensor("feed_forward.up_proj", Dtype::U8, &[e, m, h / 2], true)?,
-                    up_scales: l.tensor(
-                        "feed_forward.up_proj_scale",
-                        Dtype::U8,
-                        &[e, m, h / 32],
-                        true,
-                    )?,
-                    down: l.tensor("feed_forward.down_proj", Dtype::U8, &[e, h, m / 2], true)?,
-                    down_scales: l.tensor(
-                        "feed_forward.down_proj_scale",
-                        Dtype::U8,
-                        &[e, h, m / 32],
-                        true,
-                    )?,
+                    up,
+                    up_scales,
+                    down,
+                    down_scales,
                     scales: l.tensor(
                         "feed_forward.expert_output_norm.scale",
                         Dtype::F32,
@@ -250,10 +297,10 @@ impl Weights {
                 output: l.matrix("attention.wo.weight", [h, q], false, 0..h, l.rows(q))?,
                 input_norm: l.vector("attention_norm.weight", h)?,
                 attn_norm: l.vector("post_attention_norm.weight", h)?,
-                attn_gate: l.vector("post_attention_residual.scale", h)?,
+                attn_gate: l.residual_coefficients(kernels, "post_attention_residual.scale", h)?,
                 ffn_norm: l.vector("ffn_norm.weight", h)?,
                 post_norm: l.vector("post_ffn_norm.weight", h)?,
-                ffn_gate: l.vector("post_ffn_residual.scale", h)?,
+                ffn_gate: l.residual_coefficients(kernels, "post_ffn_residual.scale", h)?,
                 dense,
                 experts,
             });

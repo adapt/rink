@@ -6,7 +6,7 @@ struct Params {
     int rows, hidden, heads, kv, position, window, ring, parts;
     int experts, first_expert, local_experts, topk, input, output, first_vocab, vocab;
     float eps, theta, scale, routed_scale;
-    int routed_input, thinking;
+    int routed_input, thinking, layer;
 };
 #define ENTRY extern "C" __global__
 #define INLINE __device__ __forceinline__
@@ -55,8 +55,16 @@ ENTRY void input_norm(bf *dst, const float *x, const float *w, Params p) {
     for (int j = threadIdx.x; j < p.hidden; j += blockDim.x)
         dst[base + j] = pack(x[base + j] * inv * w[j]);
 }
+ENTRY void residual_coefficients(float2 *coeff, const float *gate, Params p) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < p.hidden) {
+        float s = gate[i], e = expf(-s), b = 1.f / (1.f + e);
+        float a = s < 1 ? sqrtf(1.f - b * b) : b * sqrtf(2.f * e + e * e);
+        coeff[i] = make_float2(a, b);
+    }
+}
 ENTRY void boundary(float *residual, bf *next, const float *branch, const float *post,
-                    const float *gate, const float *norm_weight, Params p) {
+                    const float2 *coeff, const float *norm_weight, Params p) {
     int base = blockIdx.x * p.hidden;
     float sum = 0;
     for (int j = threadIdx.x; j < p.hidden; j += blockDim.x) {
@@ -66,9 +74,8 @@ ENTRY void boundary(float *residual, bf *next, const float *branch, const float 
     float inv = rsqrtf(sum_block(sum) / p.hidden + p.eps);
     sum = 0;
     for (int j = threadIdx.x; j < p.hidden; j += blockDim.x) {
-        float s = gate[j], e = expf(-s), b = 1.f / (1.f + e);
-        float a = s < 1 ? sqrtf(1.f - b * b) : b * sqrtf(2.f * e + e * e);
-        float x = fmaf(b, rounded(branch[base + j]) * inv * post[j], a * residual[base + j]);
+        float2 c = coeff[j];
+        float x = fmaf(c.y, rounded(branch[base + j]) * inv * post[j], c.x * residual[base + j]);
         residual[base + j] = x;
         sum = fmaf(x, x, sum);
     }
@@ -87,7 +94,7 @@ INLINE int physical(int pos, const u32 *pages, const Params &p) {
     return p.window ? pos % p.ring : (int)pages[pos / 128] * 128 + pos % 128;
 }
 // One block per Q/K/V head. Local layers rotate neighboring dimensions.
-ENTRY void prepare_qkv(bf *query, bf *keys, bf *values, const float *src, const float *qw,
+INLINE void write_qkv(bf *query, bf *keys, bf *values, const float *src, const float *qw,
                        const float *kw, const u32 *pages, Params p) {
     int d = threadIdx.x, heads = p.heads + 2 * p.kv, row = blockIdx.x / heads,
         h = blockIdx.x % heads;
@@ -110,8 +117,27 @@ ENTRY void prepare_qkv(bf *query, bf *keys, bf *values, const float *src, const 
     else
         keys[((long long)physical(pos, pages, p) * p.kv + h - p.heads) * 128 + d] = pack(x);
 }
+// The descriptor is uploaded with the input token on every decode. All
+// captured kernels see the selected slot, including when its page map changes.
+struct DecodeState {
+    unsigned token, position;
+    unsigned long long ring;
+    const u32 *pages;
+    __device__ bf *const *kv() const { return reinterpret_cast<bf *const *>(this + 1); }
+};
+static_assert(sizeof(DecodeState) == 24, "invalid decode descriptor header");
+ENTRY void prepare_qkv(bf *query, bf *keys, bf *values, const float *src, const float *qw,
+                       const float *kw, const u32 *pages, Params p) {
+    write_qkv(query, keys, values, src, qw, kw, pages, p);
+}
+ENTRY void decode_qkv(bf *query, const float *src, const float *qw, const float *kw,
+                      const DecodeState *state, Params p) {
+    p.position = state->position;
+    p.ring = state->ring;
+    write_qkv(query, state->kv()[2 * p.layer], state->kv()[2 * p.layer + 1], src, qw, kw, state->pages, p);
+}
 // Split long contexts over CTAs; a warp owns each 128-wide dot product.
-ENTRY void attention(float *partial, const bf *query, const bf *keys, const bf *values,
+INLINE void attention_partial(float *partial, const bf *query, const bf *keys, const bf *values,
                      const u32 *pages, Params p) {
     int part = blockIdx.x % p.parts, q = blockIdx.x / p.parts, row = q / p.heads, h = q % p.heads;
     int last = p.position + row + 1, first = p.window ? max(0, last - p.window) : 0;
@@ -161,7 +187,22 @@ ENTRY void attention(float *partial, const bf *query, const bf *keys, const bf *
         out[129] = denom;
     }
 }
-ENTRY void merge_attention(bf *output, const float *partial, Params p) {
+ENTRY void attention(float *partial, const bf *query, const bf *keys, const bf *values,
+                     const u32 *pages, Params p) {
+    attention_partial(partial, query, keys, values, pages, p);
+}
+INLINE int decode_parts(const DecodeState *state, const Params &p) {
+    int length = state->position + 1;
+    return min(((p.window ? min(length, p.window) : length) + 255) / 256, 64);
+}
+ENTRY void decode_attention(float *partial, const bf *query, const DecodeState *state, Params p) {
+    p.position = state->position;
+    p.ring = state->ring;
+    p.parts = decode_parts(state, p);
+    if (blockIdx.x < p.heads * p.parts)
+        attention_partial(partial, query, state->kv()[2 * p.layer], state->kv()[2 * p.layer + 1], state->pages, p);
+}
+INLINE void merge_parts(bf *output, const float *partial, Params p) {
     int q = blockIdx.x, d = threadIdx.x;
     const float *rows = partial + (long long)q * p.parts * 130;
     float mx = rows[128];
@@ -175,29 +216,57 @@ ENTRY void merge_attention(bf *output, const float *partial, Params p) {
     }
     output[q * 128 + d] = pack(sum / denom);
 }
+ENTRY void merge_attention(bf *output, const float *partial, Params p) {
+    merge_parts(output, partial, p);
+}
+ENTRY void decode_merge(bf *output, const float *partial, const DecodeState *state, Params p) {
+    p.parts = decode_parts(state, p);
+    merge_parts(output, partial, p);
+}
+// A warp selects one token’s experts. Equal scores keep the lower expert id.
 ENTRY void route(int *ids, float *weights, const float *logits, const float *bias, Params p) {
-    int row = blockIdx.x, i = threadIdx.x;
-    __shared__ float scores[256], raw[256];
-    if (i < p.experts) {
-        raw[i] = 1.f / (1.f + expf(-logits[row * p.experts + i]));
-        scores[i] = raw[i] + bias[i];
-    }
-    __syncthreads();
-    if (i == 0) {
-        float total = 0;
-        for (int k = 0; k < p.topk; k++) {
-            int winner = 0;
-            for (int j = 1; j < p.experts; j++)
-                if (scores[j] > scores[winner])
-                    winner = j;
-            scores[winner] = -__int_as_float(0x7f800000);
-            ids[row * p.topk + k] = winner - p.first_expert;
-            weights[row * p.topk + k] = raw[winner];
-            total += raw[winner];
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (row >= p.rows)
+        return;
+    unsigned scores[8];
+    float raw[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int e = j * 32 + lane;
+        raw[j] = 0.f;
+        scores[j] = 0;
+        if (e < p.experts) {
+            raw[j] = 1.f / (1.f + expf(-logits[row * p.experts + e]));
+            float score = raw[j] + bias[e];
+            unsigned bits = __float_as_uint(score == 0.f ? 0.f : score);
+            scores[j] = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
         }
+    }
+    float total = 0.f;
+    for (int k = 0; k < p.topk; k++) {
+        unsigned best = scores[0];
+        int index = 0;
+#pragma unroll
+        for (int j = 1; j < 8; j++) {
+            if (scores[j] > best) {
+                best = scores[j];
+                index = j;
+            }
+        }
+        unsigned top = __reduce_max_sync(0xffffffff, best);
+        int e = __reduce_min_sync(0xffffffff, best == top ? 32 * index + lane : 256);
+        float value = __shfl_sync(0xffffffff, raw[index], e % 32);
+        if (lane == e % 32)
+            scores[index] = 0;
+        if (!lane) {
+            ids[row * p.topk + k] = e - p.first_expert;
+            weights[row * p.topk + k] = value;
+            total += value;
+        }
+    }
+    if (!lane)
         for (int k = 0; k < p.topk; k++)
             weights[row * p.topk + k] *= p.routed_scale / total;
-    }
 }
 INLINE float fp4(unsigned n) {
     // E2M1 positive codes: 0, .5, 1, 1.5, 2, 3, 4, 6.
@@ -230,44 +299,86 @@ ENTRY void mx_activation(bf *out, const bf *in, const int *ids, Params p) {
     float r = rintf(ldexpf(v, -quantum));
     out[i] = pack(ldexpf(fminf(448.f, fmaxf(-448.f, ldexpf(r, quantum))), exp));
 }
-// A warp computes one output row. Each rank reads only its resident expert blocks.
+// Each warp reads one [8 outputs, 32 inputs] block. Arrange each lane's
+// four FP4 pairs in the operand order of two m16n8k16 tensor-core operations.
+ENTRY void pack_experts(unsigned *dst, byte *dst_scales, const unsigned *src,
+                        const byte *scales, Params p) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long tile = i / 32;
+    int groups = p.input / 32;
+    if (tile >= (long long)p.local_experts * (p.output / 8) * groups)
+        return;
+    int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    int k = tile % groups;
+    long long src_group = ((tile / groups) * 8 + g) * groups + k;
+    unsigned word = src[src_group * 4 + t];
+    unsigned packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned part = __shfl_sync(0xffffffff, word, g * 4 + j);
+        packed |= ((part >> (8 * t)) & 255u) << (8 * j);
+    }
+    dst[i] = packed;
+    if (!t)
+        dst_scales[tile * 8 + g] = scales[src_group];
+}
+INLINE bf scaled_fp4(unsigned n, byte exponent) {
+    unsigned mag = n & 7;
+    if (exponent <= 1 || exponent >= 253)
+        return pack(fp4(n) * e8m0(exponent));
+    // For E2M1 codes 2..7 the BF16 magnitude advances by half an exponent.
+    unsigned bits = (unsigned(exponent) - 1) * 128 + (mag >= 2 ? mag * 64 : 0);
+    return (n & 8) << 12 | (mag ? bits : 0);
+}
+INLINE unsigned weight_pair(unsigned pair, byte exponent) {
+    return scaled_fp4(pair & 15, exponent) | (unsigned(scaled_fp4((pair >> 4) & 15, exponent)) << 16);
+}
+// A CTA computes eight output channels. The warps split K and read adjacent
+// words of exactly the same packed tiles used by the grouped prefill path.
 template <bool UP>
 __device__ void expert_project(bf *out, const bf *in, const byte *w, const byte *scales,
                                const int *ids, Params p) {
-    int lane = threadIdx.x % 32;
-    int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    int slot = index / p.output, y = index % p.output;
-    if (slot >= p.rows * p.topk)
-        return;
+    int channel_tiles = p.output / 8;
+    int slot = blockIdx.x / channel_tiles;
+    int channel = blockIdx.x % channel_tiles;
     int e = ids[slot];
     if (e < 0 || e >= p.local_experts)
         return;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int g = lane / 4, t = lane % 4, groups = p.input / 32;
     auto x = in + (long long)(UP ? slot / p.topk : slot) * p.input;
-    long long wr = ((long long)e * p.output + y);
-    auto bits = w + wr * (p.input / 2);
-    auto scale = scales + wr * (p.input / 32);
-    float accum[4] = {};
-    for (int col = lane * 8; col < p.input; col += 256) {
-        unsigned packed = *reinterpret_cast<const unsigned *>(bits + col / 2);
-        float f = e8m0(scale[col / 32]);
-        uint4 v = *reinterpret_cast<const uint4 *>(x + col);
-        unsigned pairs[4] = {v.x, v.y, v.z, v.w};
+    long long start = ((long long)e * channel_tiles + channel) * groups;
+    const unsigned *words = reinterpret_cast<const unsigned *>(w);
+    float sums[4] = {};
+    for (int k = warp; k < groups; k += 8) {
+        unsigned word = words[(start + k) * 32 + lane];
+        float scale = e8m0(scales[(start + k) * 8 + g]);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            unsigned nibble = packed >> (j * 8);
-            float a = unpack(bf(pairs[j])), b = unpack(bf(pairs[j] >> 16));
-            accum[j] = fmaf(a, fp4(nibble & 15) * f, accum[j]);
-            accum[j] = fmaf(b, fp4((nibble >> 4) & 15) * f, accum[j]);
+            unsigned bits = word >> (j * 8);
+            unsigned pair = *reinterpret_cast<const unsigned *>(x + k * 32 + j * 8 + 2 * t);
+            sums[j] = fmaf(unpack(bf(pair)), fp4(bits & 15) * scale, sums[j]);
+            sums[j] = fmaf(unpack(bf(pair >> 16)), fp4((bits >> 4) & 15) * scale, sums[j]);
         }
     }
-    float sum = warp_sum((accum[0] + accum[1]) + (accum[2] + accum[3]));
-    if (!lane) {
-        float v = rounded(sum);
+    float sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    sum += __shfl_down_sync(0xffffffff, sum, 2, 4);
+    sum += __shfl_down_sync(0xffffffff, sum, 1, 4);
+    __shared__ float partial[8][8];
+    if (!t)
+        partial[warp][g] = sum;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        float v = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            v += partial[j][threadIdx.x];
+        v = rounded(v);
         if (UP) {
             v = fmaxf(v, 0.f);
             v *= v;
         }
-        out[index] = pack(v);
+        out[(long long)slot * p.output + channel * 8 + threadIdx.x] = pack(v);
     }
 }
 ENTRY void expert_up(bf *out, const bf *in, const byte *w, const byte *scales, const int *ids,
@@ -363,7 +474,7 @@ ENTRY void make_tiles(int *tiles, const int *bins, Params p) {
     int count = 0;
     for (int e = 0; e < p.local_experts; e++) {
         int size = bins[e * (p.rows + 1)];
-        for (int row = 0; row < size; row += 16) {
+        for (int row = 0; row < size; row += 64) {
             tiles[1 + 2 * count] = e;
             tiles[2 + 2 * count++] = row;
         }
@@ -373,61 +484,97 @@ ENTRY void make_tiles(int *tiles, const int *bins, Params p) {
 INLINE unsigned bf_pair(const bf *row, int k) {
     return *reinterpret_cast<const unsigned *>(row + k);
 }
-INLINE unsigned weight_pair(unsigned byte_pair, float scale) {
-    return (unsigned)pack(fp4(byte_pair & 15) * scale) |
-           ((unsigned)pack(fp4((byte_pair >> 4) & 15) * scale) << 16);
+// A warp computes sixteen output channels and up to four 16-token fragments.
+// Both matrix operands are reused in registers across the independent MMA tiles.
+template <bool UP, int M>
+INLINE void expert_tile(bf *out, const bf *in, const unsigned *weights, const byte *scales,
+                        const int *slots, int rows, int first, int expert, const Params &p) {
+    int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    int slot[M][2];
+    const bf *input[M][2];
+#pragma unroll
+    for (int m = 0; m < M; m++) {
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            int r = m * 16 + g + j * 8;
+            int id = slots[r < rows ? r : 0];
+            slot[m][j] = id;
+            input[m][j] = in + (long long)(UP ? id / p.topk : id) * p.input;
+        }
+    }
+    int groups = p.input / 32;
+    long long start = ((long long)expert * (p.output / 8) + first / 8) * groups;
+    const unsigned *words = weights + start * 32 + lane;
+    const byte *exponents = scales + start * 8 + g;
+    float acc[M][2][4] = {};
+#pragma unroll 2
+    for (int k = 0; k < p.input; k += 32) {
+        unsigned bits[2] = {words[k], words[groups * 32 + k]};
+        byte exp[2] = {exponents[k / 4], exponents[groups * 8 + k / 4]};
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+            unsigned w[2][2];
+#pragma unroll
+            for (int n = 0; n < 2; n++) {
+                unsigned pairs = bits[n] >> (half * 16);
+                w[n][0] = weight_pair(pairs, exp[n]);
+                w[n][1] = weight_pair(pairs >> 8, exp[n]);
+            }
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+                int col = k + half * 16 + t * 2;
+                unsigned a[4] = {bf_pair(input[m][0], col), bf_pair(input[m][1], col),
+                                 bf_pair(input[m][0], col + 8), bf_pair(input[m][1], col + 8)};
+#pragma unroll
+                for (int n = 0; n < 2; n++) {
+                    float *v = acc[m][n];
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                        : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(w[n][0]), "r"(w[n][1]));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; m++) {
+#pragma unroll
+        for (int n = 0; n < 2; n++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (16 * m + g + 8 * (j / 2) < rows) {
+                    float v = rounded(acc[m][n][j]);
+                    if (UP) {
+                        v = fmaxf(v, 0.f);
+                        v *= v;
+                    }
+                    int col = first + n * 8 + 2 * t + j % 2;
+                    out[(long long)slot[m][j / 2] * p.output + col] = pack(v);
+                }
+            }
+        }
+    }
 }
-// Four warps share a routed 16-token tile. Each warp computes 8 output
-// channels, keeping packed FP4 weights until they enter tensor-core registers.
 template <bool UP>
 __device__ void grouped(bf *out, const bf *in, const byte *w, const byte *scales, const int *bins,
                         const int *tiles, Params p) {
-    int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-    int channels = (p.output + 31) / 32;
+    int channels = (p.output + 63) / 64;
     int tasks = tiles[0] * channels;
     for (int job = blockIdx.x; job < tasks; job += gridDim.x) {
-        int tile = job / channels, first = (job % channels) * 32 + warp * 8;
+        int tile = job / channels, first = (job % channels) * 64 + (threadIdx.x / 32) * 16;
         if (first >= p.output)
             continue;
         int e = tiles[1 + tile * 2], offset = tiles[2 + tile * 2];
         const int *bin = bins + e * (p.rows + 1);
-        int rows = min(16, bin[0] - offset);
-        int slot0 = g < rows ? bin[1 + offset + g] : bin[1 + offset];
-        int slot1 = g + 8 < rows ? bin[1 + offset + g + 8] : bin[1 + offset];
-        auto a0 = in + (long long)(UP ? slot0 / p.topk : slot0) * p.input;
-        auto a1 = in + (long long)(UP ? slot1 / p.topk : slot1) * p.input;
-        long long wr = (long long)e * p.output + first + g;
-        const unsigned *words = reinterpret_cast<const unsigned *>(w + wr * (p.input / 2));
-        const byte *scale_row = scales + wr * (p.input / 32);
-        float acc[4] = {};
-        for (int k = 0; k < p.input; k += 32) {
-            unsigned bits = words[k / 8 + t];
-            float scale = e8m0(scale_row[k / 32]);
-#pragma unroll
-            for (int half = 0; half < 2; half++) {
-                unsigned b0 = __shfl_sync(0xffffffff, bits, 4 * g + 2 * half) >> (8 * t);
-                unsigned b1 = __shfl_sync(0xffffffff, bits, 4 * g + 2 * half + 1) >> (8 * t);
-                unsigned a[4] = {
-                    bf_pair(a0, k + 16 * half + 2 * t), bf_pair(a1, k + 16 * half + 2 * t),
-                    bf_pair(a0, k + 16 * half + 2 * t + 8), bf_pair(a1, k + 16 * half + 2 * t + 8)};
-                unsigned x = weight_pair(b0, scale), y = weight_pair(b1, scale);
-                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(x), "r"(y));
-            }
-        }
-        for (int j = 0; j < 4; j++) {
-            int r = g + 8 * (j / 2), col = first + 2 * t + j % 2;
-            if (r < rows) {
-                float v = rounded(acc[j]);
-                if (UP) {
-                    v = fmaxf(v, 0.f);
-                    v *= v;
-                }
-                out[(long long)(j < 2 ? slot0 : slot1) * p.output + col] = pack(v);
-            }
-        }
+        int rows = min(64, bin[0] - offset);
+        const unsigned *weights = reinterpret_cast<const unsigned *>(w);
+        const int *slots = bin + 1 + offset;
+        if (rows > 32)
+            expert_tile<UP, 4>(out, in, weights, scales, slots, rows, first, e, p);
+        else if (rows > 16)
+            expert_tile<UP, 2>(out, in, weights, scales, slots, rows, first, e, p);
+        else
+            expert_tile<UP, 1>(out, in, weights, scales, slots, rows, first, e, p);
     }
 }
 ENTRY void grouped_up(bf *out, const bf *in, const byte *w, const byte *scales, const int *bins,

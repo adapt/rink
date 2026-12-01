@@ -95,6 +95,11 @@ pub fn run(options: ServeOptions) -> Result<()> {
     let pool_tokens = model.enable_kv_pool(context, slots, kv_pool_tokens)?;
     // Materialize the final slabs before listening using the normal admission path.
     model.reserve_slot(0, 1)?;
+    #[cfg(target_os = "linux")]
+    if let Model::Ergo(ergo) = &mut model {
+        // Capture the short-context decode stages before returning HTTP traffic.
+        ergo.step_greedy(0)?;
+    }
     model.release_slot(0);
     let (send, jobs) = mpsc::channel(slots + queued);
     let app = Arc::new(App {

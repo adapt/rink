@@ -14,7 +14,7 @@ fn distributed_logits_and_shared_pages_match_reference() -> anyhow::Result<()> {
     }
     let path = std::path::PathBuf::from(std::env::var("RINK_ERGO_FIXTURE")?);
     let expected: Expected = serde_json::from_slice(&std::fs::read(path.join("expected.json"))?)?;
-    let mut model = Ergo::load(Cuda::new()?, &path, 512, Some(32))?;
+    let mut model = Ergo::load(Cuda::new()?, &path, 512, Some(128))?;
     model.enable_pool(2, Some(512))?;
     let check = |got: &[f32]| {
         let max = got
@@ -48,5 +48,35 @@ fn distributed_logits_and_shared_pages_match_reference() -> anyhow::Result<()> {
         model.prefill_prefix(&[t])?;
     }
     check(&model.step(expected.tokens[140])?);
+    // Both slots cross a page boundary while replaying the same decode graphs.
+    // The second slot and the rebuilt pool have different physical KV addresses.
+    model.release_slot(0);
+    model.release_slot(1);
+    model.enable_pool(2, Some(512))?;
+    let other: Vec<_> = expected.tokens.iter().rev().copied().collect();
+    model.reserve_slot(0, 256)?;
+    model.prefill_prefix(&other[..124])?;
+    for &token in &other[124..other.len() - 1] {
+        model.prefill_prefix(&[token])?;
+    }
+    let other_logits = model.step(*other.last().unwrap())?;
+    model.reset()?;
+    model.prefill_prefix(&expected.tokens[..124])?;
+    model.reserve_slot(1, 192)?;
+    model.prefill_prefix(&other[..124])?;
+    for i in 124..expected.tokens.len() - 1 {
+        model.select_slot(0)?;
+        model.prefill_prefix(&expected.tokens[i..=i])?;
+        model.select_slot(1)?;
+        model.prefill_prefix(&other[i..=i])?;
+    }
+    model.select_slot(0)?;
+    check(&model.step(*expected.tokens.last().unwrap())?);
+    model.select_slot(1)?;
+    let other_decode = model.step(*other.last().unwrap())?;
+    assert_eq!(
+        other_logits, other_decode,
+        "slot interleaving changed decode logits"
+    );
     Ok(())
 }
