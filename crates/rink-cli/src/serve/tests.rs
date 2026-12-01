@@ -164,7 +164,7 @@ fn api_tools_use_the_native_chat_declarations_and_result_framing() {
     let bonsai_expected = bonsai_codec
         .user_turn_with_tools("Hello", true, 0.25, &settings.tools)
         .unwrap();
-    let native_ink = r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"city":"Lima"}}<|end_message|>"#;
+    let native_ink = r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"other","args":{"city":"Lima"}}<|end_message|>"#;
     let native_bonsai = "<tool_call>\n<function=lookup>\n<parameter=city>\nLima\n</parameter>\n</function>\n</tool_call>";
     let history: Vec<Message> = serde_json::from_value(json!([
         {"role":"system","content":"Rules"},
@@ -266,7 +266,10 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
     let tokenizer = crate::chat_fixture::tokenizer();
     let reply = crate::chat_fixture::wire(
         &tokenizer,
-        r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","name":"other","args":{"city":"Lima"}}<|end_message|>"#,
+        concat!(
+            r#"<|message_model|>lookup<|content_invoke_tool_json|>{"args":{"city":"Lima"}}<|end_message|>"#,
+            r#"<|message_model|>status<|content_invoke_tool_json|>{}<|end_message|>"#
+        ),
     );
     let completion_tokens = reply.len() + 1; // Includes the stop token.
     let (jobs, mut submissions) = mpsc::channel::<Submission>(1);
@@ -299,7 +302,8 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
         });
         for streaming in [false, true] {
             let mut body = json!({"model":"tiny","max_tokens":128,"messages":[{"role":"user","content":"Where?"}],
-                "tools":[lookup_tool()],"tool_choice":"auto","stream":streaming});
+                "tools":[lookup_tool(), {"type":"function","function":{"name":"status"}}],
+                "tool_choice":"auto","stream":streaming});
             if streaming {
                 body["stream_options"] = json!({"include_usage":true});
             }
@@ -307,7 +311,7 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
             let response = complete(State(app.clone()), Ok(Json(request))).await;
             assert!(response.headers().contains_key("x-request-id"));
             let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
-            let call = if streaming {
+            let calls = if streaming {
                 let text = std::str::from_utf8(&bytes).unwrap();
                 let mut data = text.lines().filter_map(|line| line.strip_prefix("data: ")).collect::<Vec<_>>();
                 assert_eq!(data.pop(), Some("[DONE]"));
@@ -315,22 +319,23 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
                 assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
                 assert_eq!(chunks[2]["choices"][0]["finish_reason"], "tool_calls");
                 assert_eq!(chunks[3]["usage"]["completion_tokens"], completion_tokens);
-                let call = chunks[1]["choices"][0]["delta"]["tool_calls"][0].clone();
-                assert_eq!(call["index"], 0);
-                call
+                chunks[1]["choices"][0]["delta"]["tool_calls"].clone()
             } else {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 let choice = &body["choices"][0];
                 assert_eq!(choice["finish_reason"], "tool_calls");
                 assert_eq!(choice["message"]["content"], Value::Null);
                 assert_eq!(body["usage"]["completion_tokens"],completion_tokens);
-                let call = choice["message"]["tool_calls"][0].clone();
-                assert!(call.get("index").is_none());
-                call
+                choice["message"]["tool_calls"].clone()
             };
-            assert!(!call["id"].as_str().unwrap().is_empty());
-            assert_eq!(call["type"],"function");
-            assert_eq!(call["function"],json!({"name":"lookup","arguments":r#"{"city":"Lima"}"#}));
+            assert_eq!(calls.as_array().unwrap().len(), 2);
+            for (i, call) in calls.as_array().unwrap().iter().enumerate() {
+                assert_eq!(call.get("index").and_then(Value::as_u64), streaming.then_some(i as u64));
+                assert!(!call["id"].as_str().unwrap().is_empty());
+                assert_eq!(call["type"], "function");
+            }
+            assert_eq!(calls[0]["function"],json!({"name":"lookup","arguments":r#"{"city":"Lima"}"#}));
+            assert_eq!(calls[1]["function"],json!({"name":"status","arguments":"{}"}));
         }
         worker.await.unwrap();
     });

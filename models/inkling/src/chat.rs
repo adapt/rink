@@ -312,7 +312,6 @@ pub struct ResponseParser {
 }
 
 struct Payload {
-    name: String,
     args: Value,
 }
 
@@ -330,15 +329,15 @@ impl<'de> Deserialize<'de> for Payload {
             type Value = Payload;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a tool call with name and args")
+                f.write_str("a tool-call object")
             }
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Payload, M::Error> {
-                let mut name = None;
                 let mut args = None;
                 while let Some(field) = map.next_key()? {
                     match field {
-                        Field::Name if name.is_none() => name = Some(map.next_value()?),
+                        // The message header identifies the tool. Some generations
+                        // also emit one or more names in the JSON payload.
                         Field::Name => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -347,8 +346,7 @@ impl<'de> Deserialize<'de> for Payload {
                     }
                 }
                 Ok(Payload {
-                    name: name.ok_or_else(|| de::Error::missing_field("name"))?,
-                    args: args.ok_or_else(|| de::Error::missing_field("args"))?,
+                    args: args.unwrap_or_else(|| Value::Object(Default::default())),
                 })
             }
         }
@@ -417,10 +415,6 @@ impl ResponseParser {
                             ensure!(text.len() <= 65_536, "tool arguments exceed 65536 bytes");
                             let payload: Payload =
                                 serde_json::from_str(&text).context("invalid tool-call JSON")?;
-                            ensure!(
-                                payload.name == name,
-                                "tool name differs between header and payload"
-                            );
                             ensure!(payload.args.is_object(), "tool arguments must be an object");
                             Ok(payload.args)
                         })()
