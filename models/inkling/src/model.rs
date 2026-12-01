@@ -996,7 +996,7 @@ impl<A: Accelerator> Inkling<A> {
         // softmax merge, including partial windows and masked queries.
         let (partition_kernel, partition_threads, query_tile, partition_heads) =
             if self.device.kind() == rink_core::AcceleratorKind::Cuda
-                && self.batch >= 64
+                && self.batch >= 32
                 && d == 128
                 && c.d_rel == 16
                 && self.kv_cache == KvCachePrecision::F16
@@ -1232,7 +1232,7 @@ impl<A: Accelerator> Inkling<A> {
         let count = self.batch * top;
         // Larger tiles pay off when enough tokens reuse each expert. Keep small
         // batches on eight-slot tiles to avoid multiplying mostly padding.
-        let tile_size = if self.cuda_fp4_pairs.is_some() && self.batch >= 64 {
+        let tile_size = if self.cuda_fp4_pairs.is_some() && self.batch >= 32 {
             32
         } else if self.batch >= 512 {
             64
