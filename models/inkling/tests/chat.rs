@@ -128,6 +128,22 @@ fn tool_calls_survive_pauses_and_multiple_messages_and_keep_argument_types() {
 }
 
 #[test]
+fn first_top_level_tool_name_wins() {
+    let codec = Codec::new(support::tokenizer()).unwrap();
+    let payload = r#"{"args":{"name":"nested"},"na\u006de":"bash","name":"read","name":"other"}"#;
+    let calls = parse(
+        &codec,
+        &format!("<|message_model|>bash<|content_invoke_tool_json|>{payload}<|end_message|>"),
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "bash");
+    assert_eq!(
+        calls[0].arguments.as_ref().unwrap(),
+        &json!({"name":"nested"})
+    );
+}
+
+#[test]
 fn invalid_payloads_become_errors_and_incomplete_turns_release_no_calls() {
     let codec = Codec::new(support::tokenizer()).unwrap();
     for payload in [
@@ -135,6 +151,11 @@ fn invalid_payloads_become_errors_and_incomplete_turns_release_no_calls() {
         "{\"name\":\"other\",\"args\":{}}",
         "{\"name\":\"bash\",\"args\":[]}",
         "{\"name\":\"bash\",\"args\":{},\"unknown\":true}",
+        r#"{"name":"other","name":"bash","args":{}}"#,
+        r#"{"name":null,"name":"bash","args":{}}"#,
+        r#"{"name":"bash","args":{},"name":"read","args":{}}"#,
+        r#"{"name":"bash","name":"read"}"#,
+        r#"{"args":{}}"#,
     ] {
         let calls = parse(
             &codec,

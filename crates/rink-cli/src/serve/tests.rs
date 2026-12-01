@@ -254,11 +254,17 @@ fn tool_history_matches_each_result_to_one_call_in_its_round() {
 #[test]
 fn completions_return_client_tool_calls_in_json_and_sse() {
     use axum::body::to_bytes;
+    let tokenizer = crate::chat_fixture::tokenizer();
+    let reply = crate::chat_fixture::wire(
+        &tokenizer,
+        r#"<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","name":"other","args":{"city":"Lima"}}<|end_message|>"#,
+    );
+    let completion_tokens = reply.len() + 1; // Includes the stop token.
     let (jobs, mut submissions) = mpsc::channel::<Submission>(1);
     let app = Arc::new(App {
         name: "tiny".into(),
         codec: Arc::new(Codec::Inkling(
-            rink_inkling::chat::Codec::new(crate::chat_fixture::tokenizer()).unwrap(),
+            rink_inkling::chat::Codec::new(tokenizer).unwrap(),
         )),
         context: 4096,
         pool_tokens: 4096,
@@ -268,13 +274,18 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
         started: 0,
     });
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+        let codec = app.codec.clone();
         let worker = tokio::spawn(async move {
             for _ in 0..2 {
                 let (job, admitted) = submissions.recv().await.unwrap();
                 assert_eq!(job.settings.tools[0]["name"], "lookup");
                 admitted.send(Ok(0)).unwrap();
-                let calls = vec![ApiFunction { name:"lookup".into(), arguments:r#"{"city":"Lima"}"#.into() }];
-                job.output.send(Output::Finished { reason:"tool_calls", tokens:12, calls }).await.unwrap();
+                let mut decoder = codec.decoder(&job.settings);
+                for &token in &reply {
+                    assert!(decoder.push(token).unwrap().is_none());
+                }
+                let calls = decoder.finish(&job.settings).unwrap();
+                job.output.send(Output::Finished { reason:"tool_calls", tokens:completion_tokens, calls }).await.unwrap();
             }
         });
         for streaming in [false, true] {
@@ -294,7 +305,7 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
                 let chunks = data.into_iter().map(|s| serde_json::from_str::<Value>(s).unwrap()).collect::<Vec<_>>();
                 assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
                 assert_eq!(chunks[2]["choices"][0]["finish_reason"], "tool_calls");
-                assert_eq!(chunks[3]["usage"]["completion_tokens"], 12);
+                assert_eq!(chunks[3]["usage"]["completion_tokens"], completion_tokens);
                 let call = chunks[1]["choices"][0]["delta"]["tool_calls"][0].clone();
                 assert_eq!(call["index"], 0);
                 call
@@ -303,7 +314,7 @@ fn completions_return_client_tool_calls_in_json_and_sse() {
                 let choice = &body["choices"][0];
                 assert_eq!(choice["finish_reason"], "tool_calls");
                 assert_eq!(choice["message"]["content"], Value::Null);
-                assert_eq!(body["usage"]["completion_tokens"],12);
+                assert_eq!(body["usage"]["completion_tokens"],completion_tokens);
                 let call = choice["message"]["tool_calls"][0].clone();
                 assert!(call.get("index").is_none());
                 call

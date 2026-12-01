@@ -4,9 +4,11 @@
 use anyhow::{Context, Result, bail, ensure};
 pub use rink_core::chat::Invocation;
 use rink_core::chat::{ChatTurn, ToolCodec, valid_tool_name};
-use serde::Deserialize;
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fmt;
 use tokenizers::Tokenizer;
 
 #[derive(Clone)]
@@ -306,11 +308,49 @@ pub struct ResponseParser {
     calls: Vec<Invocation>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Payload {
     name: String,
     args: Value,
+}
+
+impl<'de> Deserialize<'de> for Payload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Field {
+            Name,
+            Args,
+        }
+
+        struct PayloadVisitor;
+        impl<'de> Visitor<'de> for PayloadVisitor {
+            type Value = Payload;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tool call with name and args")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Payload, M::Error> {
+                let mut name = None;
+                let mut args = None;
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::Name if name.is_none() => name = Some(map.next_value()?),
+                        Field::Name => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        Field::Args if args.is_none() => args = Some(map.next_value()?),
+                        Field::Args => return Err(de::Error::duplicate_field("args")),
+                    }
+                }
+                Ok(Payload {
+                    name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+                    args: args.ok_or_else(|| de::Error::missing_field("args"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(PayloadVisitor)
+    }
 }
 
 impl ResponseParser {
