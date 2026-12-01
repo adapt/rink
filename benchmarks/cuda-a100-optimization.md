@@ -113,3 +113,28 @@ To reproduce the cold prefill measurements on a loaded checkpoint, run
 target/release/rink bench --model checkpoints/inkling-2-mini --context 262144 \
   --prompt-tokens 2048,8192,32768,65536 --decode-tokens 8 --repetitions 2
 ```
+
+## Inkling expert weight loading on the A100
+
+In a 2,048-token cold prefill, the baseline spent 342 ms in the NVFP4 expert up projections and 174 ms in the down projections. Each warp now reads consecutive compressed weight groups and unpacks them directly into its Tensor Core registers. Eight lanes load one activation row and reuse its routed address throughout the projection. The controller also reads its two gate matrices directly into registers. For batches of at least 128 tokens, each CUDA block computes a token's residual-block scores once and writes all its output channels.
+
+We compared `f46e491` and `d071bcf` on a single 40 GB A100 with a 262,144-token context. Each entry is the median of two full-checkpoint cold-prefill trials with eight subsequent greedy decode steps. The timing excludes checkpoint loading and decode. The model used 1,024-token prefill batches and 128-token paged KV throughout.
+
+| Prompt tokens | Before | After | Throughput before → after |
+| ---: | ---: | ---: | ---: |
+| 2,048 | 0.97 s | 0.85 s | 2,109 → 2,416 tokens/s |
+| 8,192 | 3.97 s | 3.46 s | 2,062 → 2,366 tokens/s |
+| 32,768 | 18.41 s | 16.40 s | 1,780 → 1,998 tokens/s |
+
+All eight greedy token IDs matched at each length. All 2,000,580 FP32 logits matched the recorded `7d3eed6` text replay bit for bit across the ten checkpoints described above. Peak device allocation was 28.09 GiB on both builds.
+
+The HTTP comparison used two serving slots and a shared 524,288-token KV pool. Each row is one loopback observation per build. The responses, finish reasons, tool calls and token counts matched.
+
+| Serving measurement | Before | After |
+| --- | ---: | ---: |
+| First visible text, cold 14,881-token prompt with 15 tools | 8.87 s | 7.68 s |
+| First visible text on repeat, 14,848 cached tokens | 0.85 s | 0.74 s |
+| Cold 2,064-token request while a second chat streamed | 4.27 s | 3.93 s |
+| Streaming chat's 95th-percentile gap between visible chunks | 70 ms | 62 ms |
+
+Both servers used the default 32-token prefill chunk while another chat decoded. In a separate trial with `--prefill-chunk 64`, the optimized server completed the overlapping prompt in 2.49 s and the streaming chat's 95th-percentile gap was 71 ms.
