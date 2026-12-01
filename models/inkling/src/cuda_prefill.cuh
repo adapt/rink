@@ -108,6 +108,15 @@ DEV void cuda_routed_tile(float* out, const uchar* w, const uchar* scales, const
         slot[i] = 8 * i + g < count ? list[first + 8 * i + g + 1] : 0;
     constexpr uint K = 64;
     const uint tid = threadIdx.x;
+    // Eight lanes stage one activation row. Its route and plane offsets
+    // stay the same across every 64-column tile of the dot product.
+    uint source[M / 16];
+    for (uint panel = 0; panel < M / 16; panel++) {
+        uint row = tid / 8 + 16 * panel;
+        uint routed = row < count ? list[first + row + 1] : 0;
+        source[panel] = (Down ? routed : routed / 8) * (Cols / 2) + 4 * (tid % 8);
+    }
+    uint stride = p.u[5] * (Down ? 8 : 1) * (Cols / 2);
     float sums[2][2][4] = {};
     for (uint base = 0; base < Cols; base += K) {
         Nvfp4Weights packed;
@@ -120,18 +129,15 @@ DEV void cuda_routed_tile(float* out, const uchar* w, const uchar* scales, const
                 packed.scales[n] = scales[offset / 16];
             }
         }
-        // Each half-warp reads an entire 64-element activation row.
-        for (uint i = tid * 4; i < M * K; i += 128 * 4) {
-            uint r = i / K, k = i % K, s = r < count ? list[first + r + 1] : 0;
-            uint offset = ((Down ? s : s / 8) * Cols + base + k) / 2;
-            uint stride = p.u[5] * (Down ? 8 : 1) * (Cols / 2);
-            const uint* input = x + offset;
-            *reinterpret_cast<uint2*>(&operands.high[r][k / 2]) =
-                *reinterpret_cast<const uint2*>(input);
-            *reinterpret_cast<uint2*>(&operands.low[r][k / 2]) =
-                *reinterpret_cast<const uint2*>(input + stride);
-            *reinterpret_cast<uint2*>(&operands.tail[r][k / 2]) =
-                *reinterpret_cast<const uint2*>(input + 2 * stride);
+        for (uint panel = 0; panel < M / 16; panel++) {
+            uint r = tid / 8 + 16 * panel, col = 4 * (tid % 8);
+            const uint* input = x + source[panel] + base / 2;
+            *reinterpret_cast<uint4*>(&operands.high[r][col]) =
+                *reinterpret_cast<const uint4*>(input);
+            *reinterpret_cast<uint4*>(&operands.low[r][col]) =
+                *reinterpret_cast<const uint4*>(input + stride);
+            *reinterpret_cast<uint4*>(&operands.tail[r][col]) =
+                *reinterpret_cast<const uint4*>(input + 2 * stride);
         }
         if constexpr (!Nvfp4) {
             for (uint i = tid * 8; i < N * K; i += 128 * 8) {
