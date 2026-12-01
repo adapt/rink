@@ -99,5 +99,11 @@ fn cached_sliding_window_wraps_inside_the_prefix() -> anyhow::Result<()> {
     model.reserve_slot(1, 192)?;
     assert!(model.restore_prefix(&snapshot)?);
     assert_eq!(expected, model.prefill(&tokens[128..])?);
+    model.release_slot(1);
+    model.reserve_slot(1, 64)?;
+    let reused = model.prefill(&tokens[..32])?;
+    model.select_slot(0)?;
+    model.reset()?;
+    assert_eq!(reused, model.prefill(&tokens[..32])?);
     Ok(())
 }

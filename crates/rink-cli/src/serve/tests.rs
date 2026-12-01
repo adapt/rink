@@ -584,6 +584,41 @@ fn waiting_and_slow_clients_allow_other_chats_to_progress() {
 }
 
 #[test]
+fn a_bulk_prefill_round_advances_the_companion_stream_twice() {
+    let tokenizer = crate::bonsai_chat_fixture::tokenizer();
+    let a = tokenizer.token_to_id("a").unwrap();
+    let b = tokenizer.token_to_id("b").unwrap();
+    let codec = Codec::Bonsai(rink_bonsai::chat::Codec::new(tokenizer).unwrap());
+    let capacity = Arc::new(Semaphore::new(2));
+    let (jobs, rx) = mpsc::channel(2);
+    let mut receivers = Vec::new();
+    for (token, length) in [(a, 1), (b, 768)] {
+        let (output, receiver) = mpsc::channel(16);
+        jobs.try_send((
+            Job {
+                id: "bulk".into(),
+                settings: Settings::default(),
+                prompt: Prompt::new(vec![token; length], 0),
+                limit: 6,
+                output,
+                _permit: capacity.clone().try_acquire_owned().unwrap(),
+            },
+            oneshot::channel().0,
+        ))
+        .unwrap();
+        receivers.push(receiver);
+    }
+    drop(jobs);
+    let mut model = Echo::default();
+    scheduler::run(&mut model, &codec, rx, 2, 192, 512);
+    assert_eq!(
+        model.work[..4],
+        [(0, vec![a]), (0, vec![a]), (0, vec![a]), (1, vec![b; 192])]
+    );
+    assert_eq!(capacity.available_permits(), 2);
+}
+
+#[test]
 fn inline_images_use_native_framing_and_reach_the_selected_slot_as_complete_images() {
     let t = crate::chat_fixture::tokenizer();
     let ink = rink_inkling::chat::Codec::new(t).unwrap();

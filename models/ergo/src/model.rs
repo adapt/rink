@@ -139,6 +139,7 @@ struct Rank {
     s: Scratch,
     special: B,
     pool: PagePool<B>,
+    local_slabs: Vec<B>,
     slots: Vec<Option<Slot>>,
 }
 pub struct Ergo {
@@ -228,6 +229,7 @@ impl Ergo {
                 k,
                 s,
                 pool,
+                local_slabs: Vec::new(),
                 slots: Vec::new(),
             });
         }
@@ -328,12 +330,11 @@ impl Ergo {
         let local_layers = (0..self.c.num_hidden_layers)
             .filter(|&i| !self.c.global(i))
             .count();
-        let private = 4
+        let private_per_slot = 4
             * (self.c.num_key_value_heads / n)
             * 128
             * local_layers
-            * self.context.min(self.c.local_attention_window + self.batch)
-            * slots;
+            * self.context.min(self.c.local_attention_window + self.batch);
         let maximum = self
             .ranks
             .iter()
@@ -342,11 +343,12 @@ impl Ergo {
                     r.gpu
                         .recommended_memory()
                         .saturating_sub(r.gpu.allocated_memory()) as usize;
-                let existing = r.pool.allocated_bytes();
+                let existing = r.pool.allocated_bytes()
+                    + r.local_slabs.iter().map(Buffer::byte_len).sum::<usize>();
                 let bytes = available
                     .saturating_add(existing)
                     .saturating_sub(available / 20)
-                    .saturating_sub(private);
+                    .saturating_sub(private_per_slot.saturating_mul(slots));
                 (bytes / row.max(1)).min(layout.max_tokens(r.gpu.max_buffer_bytes())) / PAGE_TOKENS
             })
             .min()
@@ -359,6 +361,7 @@ impl Ergo {
             "insufficient GPU memory for {pages} Ergo KV pages"
         );
         for r in &mut self.ranks {
+            r.local_slabs.clear();
             r.pool = PagePool::new(&mut r.gpu, &layout, pages)?;
         }
         // Materialize the final slabs before accepting any client.
@@ -368,6 +371,13 @@ impl Ergo {
                     unsafe {
                         r.pool.layer(&mut r.gpu, i)?;
                     }
+                }
+            }
+        }
+        if private_per_slot > 0 {
+            for r in &mut self.ranks {
+                for _ in 0..slots {
+                    r.local_slabs.push(r.gpu.allocate(private_per_slot)?);
                 }
             }
         }
@@ -1167,13 +1177,21 @@ impl MultiSequenceModel for Ergo {
                     r.slots.resize_with(id + 1, || None);
                 }
                 let mut local = Vec::new();
+                let mut offset = 0;
+
                 // DecodeState's header contains token/position, ring and page map.
                 // Subsequent words are K/V address pairs in layer order. The slot
-                // owns its local buffers and the resident pool owns the global ones.
+                // holds views of its private slab and the pool owns the global pages.
                 let mut decode_state = vec![0, ring as u64, 0];
                 for i in 0..c.num_hidden_layers {
                     let (k, v) = if c.global(i) {
                         unsafe { r.pool.layer(&mut r.gpu, i)? }
+                    } else if let Some(slab) = r.local_slabs.get(id) {
+                        // Only this slot can use its slab. Attention reads positions
+                        // initialized by the current request or restored from its prefix.
+                        let pair = (slab.view(offset, bytes)?, slab.view(offset + bytes, bytes)?);
+                        offset += 2 * bytes;
+                        pair
                     } else {
                         (r.gpu.allocate(bytes)?, r.gpu.allocate(bytes)?)
                     };

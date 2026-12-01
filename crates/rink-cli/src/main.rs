@@ -159,7 +159,7 @@ struct ServeOptions {
     /// Total tokens in the shared GPU KV pool (automatically sized by default).
     #[arg(long)]
     kv_pool_tokens: Option<usize>,
-    /// Maximum prompt tokens per round while another chat is decoding (Ergo: 256, others: 32).
+    /// Maximum prompt tokens per round while another chat is decoding (192 for Ergo, 32 for other models).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4096))]
     prefill_chunk: Option<u16>,
 }

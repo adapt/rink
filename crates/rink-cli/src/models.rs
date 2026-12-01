@@ -225,7 +225,7 @@ pub mod loaded {
         pub fn concurrent_prefill_chunk(&self) -> usize {
             match self {
                 #[cfg(target_os = "linux")]
-                Self::Ergo(_) => 256,
+                Self::Ergo(_) => 192,
                 _ => 32,
             }
         }

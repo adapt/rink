@@ -292,19 +292,26 @@ pub(super) fn run(
                 }
             }
         }
-        for (slot, chat) in active.iter_mut().enumerate() {
-            if chat.as_ref().is_some_and(|c| c.last_token.is_some())
-                && advance_slot(slot, chat, model, chunk, codec, &mut cache)
-            {
-                memory_blocked = false;
+        let prefill_slot = (0..slots)
+            .map(|i| (next_prefill + i) % slots)
+            .find(|&i| active[i].as_ref().is_some_and(|c| c.last_token.is_none()));
+        // With a bulk prefill chunk, advance each streaming chat twice so its
+        // output rate keeps up while the scheduler works through the new prompt.
+        let decode_steps = if prefill_slot.is_some() && chunk >= 128 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..decode_steps {
+            for (slot, chat) in active.iter_mut().enumerate() {
+                if chat.as_ref().is_some_and(|c| c.last_token.is_some())
+                    && advance_slot(slot, chat, model, chunk, codec, &mut cache)
+                {
+                    memory_blocked = false;
+                }
             }
         }
-        // One rotating prefill per round gives prompts progress and bounds
-        // how much prompt work can delay an already streaming reply.
-        if let Some(slot) = (0..slots)
-            .map(|i| (next_prefill + i) % slots)
-            .find(|&i| active[i].as_ref().is_some_and(|c| c.last_token.is_none()))
-        {
+        if let Some(slot) = prefill_slot {
             let decoding = active
                 .iter()
                 .flatten()

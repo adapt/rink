@@ -164,11 +164,11 @@ When pages get scarce, the scheduler lets a chat finish and release its pages
 before granting growth that would leave every chat waiting. A request whose
 prompt and reply allowance cannot fit on their own receives HTTP 503.
 
-By default up to two active chats share the weights. The GPU worker advances
-each generating chat one token per round. While a reply is streaming, it
-processes up to 256 prompt tokens per round for Ergo and 32 for Inkling and Bonsai. When every active chat is prefilling, the
-worker rotates through them using the model's native batch size. Another 16
-requests can wait.
+By default up to two active chats share the weights. When a chat is decoding,
+Ergo processes up to 192 prompt tokens between pairs of decode steps. Inkling
+and Bonsai default to 32 prompt tokens between individual decode steps. When
+every active chat is prefilling, the worker rotates through them using the
+model's native batch size. Another 16 requests can wait.
 Use `--max-active`, `--context`, `--prefill-chunk`, and `--max-queued` to
 adjust these limits. Increasing active chats or context requires more GPU memory.
 When all active and waiting slots are occupied, the server returns HTTP 429.
