@@ -222,6 +222,13 @@ pub mod loaded {
             };
             Ok(pages * rink_core::paged_kv::PAGE_TOKENS)
         }
+        pub fn concurrent_prefill_chunk(&self) -> usize {
+            match self {
+                #[cfg(target_os = "linux")]
+                Self::Ergo(_) => 256,
+                _ => 32,
+            }
+        }
         pub fn prefill_batch_limit(&self) -> usize {
             match self {
                 Self::Inkling(m) => m.prefill_batch_limit(),

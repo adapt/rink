@@ -42,6 +42,7 @@ impl Cuda {
     }
     pub fn begin_stream_capture(&mut self) -> Result<StreamCapture> {
         self.flush_graph()?;
+        self.begin_encoding()?;
         self.owner
             .stream
             .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
@@ -94,6 +95,15 @@ impl Drop for StreamCapture {
 }
 
 impl CapturedGraph {
+    /// Materialize the executable before launching cooperating peer kernels.
+    pub fn upload(&self) -> Result<()> {
+        self.owner.stream.context().bind_to_thread()?;
+        unsafe {
+            sys::cuGraphUpload(self.exec, self.owner.stream.cu_stream()).result()?;
+        }
+        self.owner.stream.synchronize()?;
+        Ok(())
+    }
     /// Run the captured operations on their original stream.
     ///
     /// # Safety

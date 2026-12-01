@@ -88,6 +88,9 @@ pub fn run(options: ServeOptions) -> Result<()> {
     )?;
     // Charge the shared prefill/decode workspace before admitting requests.
     let idle_chunk = model.prefill_batch_limit();
+    let prefill_chunk = prefill_chunk
+        .map(usize::from)
+        .unwrap_or_else(|| model.concurrent_prefill_chunk());
     let warmup = idle_chunk.min(context);
     model.reserve_slot(0, warmup)?;
     model.prefill_greedy(&vec![0; warmup])?;
@@ -132,7 +135,7 @@ pub fn run(options: ServeOptions) -> Result<()> {
         &codec,
         jobs,
         slots,
-        usize::from(prefill_chunk).min(idle_chunk),
+        prefill_chunk.min(idle_chunk),
         idle_chunk,
     );
     http.join()

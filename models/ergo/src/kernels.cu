@@ -39,6 +39,60 @@ INLINE float sum_block(float x) {
     __syncthreads();
     return x;
 }
+// One small all-reduce per rank, with one CTA for each 512 floats. Peers
+// signal arrival into local memory. A second barrier protects in-place writes
+// until every peer has consumed the same partition of the input.
+using counter = unsigned long long;
+struct Peer {
+    counter *signals;
+    float4 *residual, *branch;
+};
+struct PeerGroup {
+    counter rank, size;
+    Peer peers[8];
+};
+INLINE void peer_barrier(const PeerGroup *group, int phase, counter epoch) {
+    int lane = threadIdx.x;
+    if (lane < group->size) {
+        int base = 32 + (blockIdx.x * 2 + phase) * 8;
+        counter *send = group->peers[lane].signals + base + group->rank;
+        const counter *receive = group->peers[group->rank].signals + base + lane;
+        asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(send), "l"(epoch) : "memory");
+        counter arrived;
+        do {
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(arrived)
+                         : "l"(receive)
+                         : "memory");
+        } while (arrived != epoch);
+    }
+    __syncthreads();
+}
+ENTRY void peer_sum(const PeerGroup *group, Params p) {
+    __shared__ counter epoch;
+    if (!threadIdx.x)
+        epoch = ++group->peers[group->rank].signals[blockIdx.x];
+    __syncthreads();
+    peer_barrier(group, 0, epoch);
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float4 value = {};
+    if (i < p.output / 4) {
+        for (int r = 0; r < group->size; r++) {
+            const Peer &peer = group->peers[r];
+            float4 x = (p.routed_input ? peer.branch : peer.residual)[i];
+            value.x += x.x;
+            value.y += x.y;
+            value.z += x.z;
+            value.w += x.w;
+        }
+    }
+    __syncthreads();
+    peer_barrier(group, 1, epoch);
+    if (i < p.output / 4) {
+        const Peer &self = group->peers[group->rank];
+        (p.routed_input ? self.branch : self.residual)[i] = value;
+    }
+}
 ENTRY void embed(float *residual, const float *w, const u32 *ids, Params p) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.rows * p.hidden)
@@ -82,6 +136,54 @@ ENTRY void boundary(float *residual, bf *next, const float *branch, const float 
     inv = rsqrtf(sum_block(sum) / p.hidden + p.eps);
     for (int j = threadIdx.x; j < p.hidden; j += blockDim.x)
         next[base + j] = pack(residual[base + j] * inv * norm_weight[j]);
+}
+// Shard single-token RMS reductions across SMs. Each following warp
+// combines the (at most 32) partial sums from the preceding graph node.
+INLINE float inverse_rms(const float *parts, Params p) {
+    int lane = threadIdx.x % 32;
+    float sum = warp_sum(lane < gridDim.x ? parts[lane] : 0.f);
+    return rsqrtf(__shfl_sync(0xffffffff, sum, 0) / p.hidden + p.eps);
+}
+ENTRY void branch_stats(float *stats, const float *branch, Params p) {
+    float sum = 0.f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < p.hidden; i += blockDim.x * gridDim.x) {
+        float x = rounded(branch[i]);
+        sum = fmaf(x, x, sum);
+    }
+    sum = sum_block(sum);
+    if (!threadIdx.x)
+        stats[blockIdx.x] = sum;
+}
+ENTRY void add_shared_stats(float *branch, const float *scale, float *stats, Params p) {
+    float inv = inverse_rms(stats, p), sum = 0.f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < p.hidden; i += blockDim.x * gridDim.x) {
+        float shared = rounded(rounded(branch[p.hidden + i]) * inv * scale[i]);
+        float x = rounded(rounded(branch[i]) + shared);
+        branch[i] = x;
+        sum = fmaf(x, x, sum);
+    }
+    sum = sum_block(sum);
+    if (!threadIdx.x)
+        stats[32 + blockIdx.x] = sum;
+}
+ENTRY void mix_residual(float *residual, const float *branch, const float *post,
+                        const float2 *coeff, float *stats, Params p) {
+    float inv = inverse_rms(stats + (p.routed_input ? 32 : 0), p), sum = 0.f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < p.hidden; i += blockDim.x * gridDim.x) {
+        float2 gate = coeff[i];
+        float x = fmaf(gate.y, rounded(branch[i]) * inv * post[i], gate.x * residual[i]);
+        residual[i] = x;
+        sum = fmaf(x, x, sum);
+    }
+    sum = sum_block(sum);
+    if (!threadIdx.x)
+        stats[(p.routed_input ? 0 : 32) + blockIdx.x] = sum;
+}
+ENTRY void finish_norm(bf *next, const float *residual, const float *weight, const float *stats,
+                       Params p) {
+    float inv = inverse_rms(stats + (p.routed_input ? 0 : 32), p);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < p.hidden; i += blockDim.x * gridDim.x)
+        next[i] = pack(residual[i] * inv * weight[i]);
 }
 ENTRY void relu2(bf *dst, const float *src, Params p) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -193,7 +295,7 @@ ENTRY void attention(float *partial, const bf *query, const bf *keys, const bf *
 }
 INLINE int decode_parts(const DecodeState *state, const Params &p) {
     int length = state->position + 1;
-    return min(((p.window ? min(length, p.window) : length) + 255) / 256, 64);
+    return min(((p.window ? min(length, p.window) : length) + 31) / 32, 256);
 }
 ENTRY void decode_attention(float *partial, const bf *query, const DecodeState *state, Params p) {
     p.position = state->position;
@@ -221,7 +323,35 @@ ENTRY void merge_attention(bf *output, const float *partial, Params p) {
 }
 ENTRY void decode_merge(bf *output, const float *partial, const DecodeState *state, Params p) {
     p.parts = decode_parts(state, p);
-    merge_parts(output, partial, p);
+    if (p.parts <= 4) {
+        merge_parts(output, partial, p);
+        return;
+    }
+    const float *rows = partial + (long long)blockIdx.x * p.parts * 130;
+    __shared__ float scales[256], warp_max[4], maximum;
+    int d = threadIdx.x;
+    float mx = -__int_as_float(0x7f800000);
+    for (int a = d; a < p.parts; a += 128)
+        mx = fmaxf(mx, rows[a * 130 + 128]);
+    for (int k = 16; k; k /= 2)
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, k));
+    if (d % 32 == 0)
+        warp_max[d / 32] = mx;
+    __syncthreads();
+    if (!d)
+        maximum = fmaxf(fmaxf(warp_max[0], warp_max[1]), fmaxf(warp_max[2], warp_max[3]));
+    __syncthreads();
+    float denom = 0.f;
+    for (int a = d; a < p.parts; a += 128) {
+        float scale = expf(rows[a * 130 + 128] - maximum);
+        scales[a] = scale;
+        denom = fmaf(scale, rows[a * 130 + 129], denom);
+    }
+    denom = sum_block(denom);
+    float v = 0.f;
+    for (int a = 0; a < p.parts; a++)
+        v = fmaf(scales[a], rows[a * 130 + d], v);
+    output[blockIdx.x * 128 + d] = pack(v / denom);
 }
 // A warp selects one token’s experts. Equal scores keep the lower expert id.
 ENTRY void route(int *ids, float *weights, const float *logits, const float *bias, Params p) {
@@ -243,6 +373,7 @@ ENTRY void route(int *ids, float *weights, const float *logits, const float *bia
         }
     }
     float total = 0.f;
+    int local = 0;
     for (int k = 0; k < p.topk; k++) {
         unsigned best = scores[0];
         int index = 0;
@@ -260,10 +391,14 @@ ENTRY void route(int *ids, float *weights, const float *logits, const float *bia
             scores[index] = 0;
         if (!lane) {
             ids[row * p.topk + k] = e - p.first_expert;
+            if (p.rows == 1 && e >= p.first_expert && e < p.first_expert + p.local_experts)
+                ids[p.topk + 1 + local++] = k;
             weights[row * p.topk + k] = value;
             total += value;
         }
     }
+    if (!lane && p.rows == 1)
+        ids[p.topk] = local;
     if (!lane)
         for (int k = 0; k < p.topk; k++)
             weights[row * p.topk + k] *= p.routed_scale / total;
@@ -316,22 +451,28 @@ ENTRY void pack_experts(unsigned *dst, byte *dst_scales, const unsigned *src,
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         unsigned part = __shfl_sync(0xffffffff, word, g * 4 + j);
-        packed |= ((part >> (8 * t)) & 255u) << (8 * j);
+        unsigned pair = (part >> (8 * t)) & 255u;
+        // In each halfword store four successive K fragments. Swap magnitude
+        // codes 0 and 1 so every nonzero code needs the same exponent addition.
+        pair ^= ((~(pair | (pair >> 1)) >> 1) & 0x11u);
+        packed |= (pair & 15u) << (4 * j);
+        packed |= (pair >> 4) << (16 + 4 * j);
     }
     dst[i] = packed;
     if (!t)
         dst_scales[tile * 8 + g] = scales[src_group];
 }
-INLINE bf scaled_fp4(unsigned n, byte exponent) {
-    unsigned mag = n & 7;
-    if (exponent <= 1 || exponent >= 253)
-        return pack(fp4(n) * e8m0(exponent));
-    // For E2M1 codes 2..7 the BF16 magnitude advances by half an exponent.
-    unsigned bits = (unsigned(exponent) - 1) * 128 + (mag >= 2 ? mag * 64 : 0);
-    return (n & 8) << 12 | (mag ? bits : 0);
-}
-INLINE unsigned weight_pair(unsigned pair, byte exponent) {
-    return scaled_fp4(pair & 15, exponent) | (unsigned(scaled_fp4((pair >> 4) & 15, exponent)) << 16);
+INLINE unsigned weight_pair(unsigned bits, byte exponent) {
+    // Two independent BF16 lanes. The MX exponent is shared by both weights.
+    unsigned mag = bits & 0x00070007u;
+    unsigned sign = (bits & 0x00080008u) << 12;
+    if (exponent > 1 && exponent < 253) {
+        unsigned base = unsigned(exponent - 1) * 0x00800080u;
+        return sign | ((base + (mag << 6)) & __vcmpne2(mag, 0x00010001u));
+    }
+    unsigned codes = bits ^ ((~(bits | (bits >> 1)) >> 1) & 0x00010001u);
+    float scale = e8m0(exponent);
+    return pack(fp4(codes & 15) * scale) | (unsigned(pack(fp4((codes >> 16) & 15) * scale)) << 16);
 }
 // A CTA computes eight output channels. The warps split K and read adjacent
 // words of exactly the same packed tiles used by the grouped prefill path.
@@ -352,13 +493,13 @@ __device__ void expert_project(bf *out, const bf *in, const byte *w, const byte 
     float sums[4] = {};
     for (int k = warp; k < groups; k += 8) {
         unsigned word = words[(start + k) * 32 + lane];
-        float scale = e8m0(scales[(start + k) * 8 + g]);
+        byte exponent = scales[(start + k) * 8 + g];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            unsigned bits = word >> (j * 8);
+            unsigned weights = weight_pair(word >> (j * 4), exponent);
             unsigned pair = *reinterpret_cast<const unsigned *>(x + k * 32 + j * 8 + 2 * t);
-            sums[j] = fmaf(unpack(bf(pair)), fp4(bits & 15) * scale, sums[j]);
-            sums[j] = fmaf(unpack(bf(pair >> 16)), fp4((bits >> 4) & 15) * scale, sums[j]);
+            sums[j] = fmaf(unpack(bf(pair)), unpack(bf(weights)), sums[j]);
+            sums[j] = fmaf(unpack(bf(pair >> 16)), unpack(bf(weights >> 16)), sums[j]);
         }
     }
     float sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
@@ -380,6 +521,59 @@ __device__ void expert_project(bf *out, const bf *in, const byte *w, const byte 
         }
         out[(long long)slot * p.output + channel * 8 + threadIdx.x] = pack(v);
     }
+}
+// One decode token. Compact routing avoids launching one full output grid
+// for every remote expert. Each warp uses MMA on the resident FP4 fragments.
+template <bool UP>
+__device__ void decode_expert(bf *out, const bf *in, const unsigned *w, const byte *scales,
+                              const int *ids, Params p) {
+    int chunks = p.output / 8, channel = blockIdx.x % chunks, groups = p.input / 32;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32, t = lane % 4;
+    __shared__ float partial[4][8];
+    for (int local = blockIdx.x / chunks; local < ids[p.topk]; local += gridDim.x / chunks) {
+        int slot = ids[p.topk + 1 + local];
+        const bf *x = in + (long long)(UP ? 0 : slot) * p.input;
+        long long start = ((long long)ids[slot] * chunks + channel) * groups;
+        float v[4] = {};
+        for (int k = warp; k < groups; k += 4) {
+            unsigned word = w[(start + k) * 32 + lane];
+            byte exponent = scales[(start + k) * 8 + lane / 4];
+#pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const unsigned *src = reinterpret_cast<const unsigned *>(x + k * 32 + half * 16);
+                unsigned a = src[t], b = src[t + 4], bits = word >> (half * 8);
+                unsigned w0 = weight_pair(bits, exponent), w1 = weight_pair(bits >> 4, exponent);
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3},{%4,%4,%5,%5},{%6,%7},{%0,%1,%2,%3};"
+                    : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+                    : "r"(a), "r"(b), "r"(w0), "r"(w1));
+            }
+        }
+        if (lane < 4) {
+            partial[warp][t * 2] = v[0];
+            partial[warp][t * 2 + 1] = v[1];
+        }
+        __syncthreads();
+        if (threadIdx.x < 8) {
+            int d = threadIdx.x;
+            float value =
+                rounded((partial[0][d] + partial[1][d]) + (partial[2][d] + partial[3][d]));
+            if (UP) {
+                value = fmaxf(value, 0.f);
+                value *= value;
+            }
+            out[(long long)slot * p.output + channel * 8 + d] = pack(value);
+        }
+        __syncthreads();
+    }
+}
+ENTRY void decode_expert_up(bf *out, const bf *in, const unsigned *w, const byte *scales,
+                            const int *ids, Params p) {
+    decode_expert<true>(out, in, w, scales, ids, p);
+}
+ENTRY void decode_expert_down(bf *out, const bf *in, const unsigned *w, const byte *scales,
+                              const int *ids, Params p) {
+    decode_expert<false>(out, in, w, scales, ids, p);
 }
 ENTRY void expert_up(bf *out, const bf *in, const byte *w, const byte *scales, const int *ids,
                      Params p) {
@@ -484,14 +678,40 @@ ENTRY void make_tiles(int *tiles, const int *bins, Params p) {
 INLINE unsigned bf_pair(const bf *row, int k) {
     return *reinterpret_cast<const unsigned *>(row + k);
 }
+// Assemble each routed activation fragment once. All output-channel warps
+// can then load a contiguous vector in the register layout consumed by MMA.
+ENTRY void pack_routed(uint4 *packed, const bf *input, const int *bins, const int *tiles,
+                       Params p) {
+    int groups = p.input / 32;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int g = lane / 4, pair = (lane % 4) * 2;
+    for (int job = blockIdx.x; job < tiles[0] * groups; job += gridDim.x) {
+        int tile = job / groups, k = (job % groups) * 32 + (warp % 2) * 16 + pair;
+        int expert = tiles[1 + tile * 2], start = tiles[2 + tile * 2] + (warp / 2) * 16 + g;
+        const int *bin = bins + expert * (p.rows + 1);
+        uint4 a = {};
+        if (start < bin[0]) {
+            int id = bin[start + 1];
+            const bf *row = input + (long long)(p.routed_input ? id : id / p.topk) * p.input;
+            a.x = bf_pair(row, k);
+            a.z = bf_pair(row, k + 8);
+        }
+        if (start + 8 < bin[0]) {
+            int id = bin[start + 9];
+            const bf *row = input + (long long)(p.routed_input ? id : id / p.topk) * p.input;
+            a.y = bf_pair(row, k);
+            a.w = bf_pair(row, k + 8);
+        }
+        packed[(long long)job * 256 + threadIdx.x] = a;
+    }
+}
 // A warp computes sixteen output channels and up to four 16-token fragments.
 // Both matrix operands are reused in registers across the independent MMA tiles.
 template <bool UP, int M>
-INLINE void expert_tile(bf *out, const bf *in, const unsigned *weights, const byte *scales,
+INLINE void expert_tile(bf *out, const uint4 *packed, const unsigned *weights, const byte *scales,
                         const int *slots, int rows, int first, int expert, const Params &p) {
     int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     int slot[M][2];
-    const bf *input[M][2];
 #pragma unroll
     for (int m = 0; m < M; m++) {
 #pragma unroll
@@ -499,7 +719,6 @@ INLINE void expert_tile(bf *out, const bf *in, const unsigned *weights, const by
             int r = m * 16 + g + j * 8;
             int id = slots[r < rows ? r : 0];
             slot[m][j] = id;
-            input[m][j] = in + (long long)(UP ? id / p.topk : id) * p.input;
         }
     }
     int groups = p.input / 32;
@@ -516,22 +735,20 @@ INLINE void expert_tile(bf *out, const bf *in, const unsigned *weights, const by
             unsigned w[2][2];
 #pragma unroll
             for (int n = 0; n < 2; n++) {
-                unsigned pairs = bits[n] >> (half * 16);
+                unsigned pairs = bits[n] >> (half * 8);
                 w[n][0] = weight_pair(pairs, exp[n]);
-                w[n][1] = weight_pair(pairs >> 8, exp[n]);
+                w[n][1] = weight_pair(pairs >> 4, exp[n]);
             }
 #pragma unroll
             for (int m = 0; m < M; m++) {
-                int col = k + half * 16 + t * 2;
-                unsigned a[4] = {bf_pair(input[m][0], col), bf_pair(input[m][1], col),
-                                 bf_pair(input[m][0], col + 8), bf_pair(input[m][1], col + 8)};
+                uint4 a = packed[(k / 32 * 8 + m * 2 + half) * 32 + lane];
 #pragma unroll
                 for (int n = 0; n < 2; n++) {
                     float *v = acc[m][n];
                     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                         : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
-                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(w[n][0]), "r"(w[n][1]));
+                        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(w[n][0]), "r"(w[n][1]));
                 }
             }
         }
@@ -569,12 +786,14 @@ __device__ void grouped(bf *out, const bf *in, const byte *w, const byte *scales
         int rows = min(64, bin[0] - offset);
         const unsigned *weights = reinterpret_cast<const unsigned *>(w);
         const int *slots = bin + 1 + offset;
+        const uint4 *packed =
+            reinterpret_cast<const uint4 *>(in) + (long long)tile * (p.input / 32) * 256;
         if (rows > 32)
-            expert_tile<UP, 4>(out, in, weights, scales, slots, rows, first, e, p);
+            expert_tile<UP, 4>(out, packed, weights, scales, slots, rows, first, e, p);
         else if (rows > 16)
-            expert_tile<UP, 2>(out, in, weights, scales, slots, rows, first, e, p);
+            expert_tile<UP, 2>(out, packed, weights, scales, slots, rows, first, e, p);
         else
-            expert_tile<UP, 1>(out, in, weights, scales, slots, rows, first, e, p);
+            expert_tile<UP, 1>(out, packed, weights, scales, slots, rows, first, e, p);
     }
 }
 ENTRY void grouped_up(bf *out, const bf *in, const byte *w, const byte *scales, const int *bins,

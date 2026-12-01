@@ -165,8 +165,8 @@ before granting growth that would leave every chat waiting. A request whose
 prompt and reply allowance cannot fit on their own receives HTTP 503.
 
 By default up to two active chats share the weights. The GPU worker advances
-each generating chat one token per round, then processes up to 32 prompt
-tokens while a reply is streaming. When every active chat is prefilling, the
+each generating chat one token per round. While a reply is streaming, it
+processes up to 256 prompt tokens per round for Ergo and 32 for Inkling and Bonsai. When every active chat is prefilling, the
 worker rotates through them using the model's native batch size. Another 16
 requests can wait.
 Use `--max-active`, `--context`, `--prefill-chunk`, and `--max-queued` to

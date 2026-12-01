@@ -19,6 +19,37 @@ fn check(code: nccl::ncclResult_t) -> Result<()> {
     Ok(())
 }
 
+impl Cuda {
+    /// Enable direct loads and system-scope signaling on a native peer link.
+    pub fn enable_atomic_peer(&self, peer: &Cuda) -> Result<bool> {
+        use cudarc::driver::sys;
+        let local = self.owner.stream.context();
+        let remote = peer.owner.stream.context();
+        let mut supported = 0;
+        unsafe {
+            sys::cuDeviceGetP2PAttribute(
+                &mut supported,
+                sys::CUdevice_P2PAttribute::CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED,
+                local.cu_device(),
+                remote.cu_device(),
+            )
+            .result()?;
+        }
+        if supported == 0
+            || local.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
+                < 32
+        {
+            return Ok(false);
+        }
+        local.bind_to_thread()?;
+        let result = unsafe { sys::cuCtxEnablePeerAccess(remote.cu_ctx(), 0) };
+        if result != sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            result.result()?;
+        }
+        Ok(true)
+    }
+}
+
 impl Collective {
     pub fn new(devices: &[Cuda]) -> Result<Self> {
         ensure!(!devices.is_empty(), "empty CUDA group");
