@@ -82,3 +82,34 @@ We measured Inkling 2 Mini on the A100 above with two active slots, a 262,144-to
 The throughput rows use `rink bench` with a warm model and a reset sequence, one baseline trial and the mean of two optimized trials. Each HTTP measurement is a single observation. Both builds generated the same greeting for the tool-bearing request. The ten fixed-token replay checkpoints described above selected the same next token. The Tensor Core prefill changes FP32 reduction order, and individual logit values differed.
 
 With `34af47e`, a cold 2,064-token request arriving while a second chat streamed a 192-token reply completed in 8.81 seconds, down from 10.44 seconds at `ff5975b`. The streaming reply’s 95th-percentile gap between visible chunks fell from 163 to 140 milliseconds. Both servers used the default 32-token scheduling quantum.
+
+## Inkling prefill with shared KV tiles and cuBLAS
+
+On the same 40 GB A100, we compared `1f7c1bc` with `7d3eed6` using the released Inkling 2 Mini checkpoint, a 262,144-token context, 128-token FP16 KV pages and the default 1,024-token prefill batch. The table reports median cold prefill wall time from two trials per shape, except for one 65,536-token baseline trial. We reset the sequence between trials and excluded checkpoint loading and subsequent decode from the timings.
+
+| Prompt tokens | Before | After | Throughput before → after | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 1.31 s | 0.97 s | 1,562 → 2,112 tokens/s | 1.35× |
+| 8,192 | 5.78 s | 3.97 s | 1,417 → 2,062 tokens/s | 1.46× |
+| 32,768 | 31.31 s | 18.41 s | 1,047 → 1,780 tokens/s | 1.70× |
+| 65,536 | 87.58 s | 44.59 s | 748 → 1,470 tokens/s | 1.96× |
+
+The paged kernel loads one physical KV tile for up to 64 queries. Dense projections batch three BF16 activation components into one cuBLAS matrix multiply with FP32 output. The routed projections reuse the packed activation components across expert tiles. Peak sampled device memory during the single-chat trials was 28.03 GiB before and 28.09 GiB after.
+
+We also ran the same requests over loopback with two serving slots and a 524,288-token shared KV pool. Each HTTP row is one observation per build.
+
+| Serving measurement | Before | After |
+| --- | ---: | ---: |
+| First visible text, cold 14,881-token prompt with 15 tool definitions | 12.83 s | 8.74 s |
+| First visible text on repeat, 14,848 cached tokens | 0.83 s | 0.75 s |
+| Cold 2,064-token request while a second chat streamed | 8.86 s | 4.29 s |
+| Streaming chat's 95th-percentile gap between visible chunks | 140 ms | 71 ms |
+
+Both builds returned the same greeting for the tool-bearing prompt and the same first four greedy token IDs at all four benchmark lengths. The optimized build returned bit-identical FP32 logits across two independent fixed-token replays. All ten greedy decisions matched the recorded `c01b8af` reference replay. The same replay on `1f7c1bc` stopped at position 162 with non-finite logits in two runs. Individual logits differ from the complete reference because the Tensor Core reductions have a different accumulation order.
+
+To reproduce the cold prefill measurements on a loaded checkpoint, run
+
+```sh
+target/release/rink bench --model checkpoints/inkling-2-mini --context 262144 \
+  --prompt-tokens 2048,8192,32768,65536 --decode-tokens 8 --repetitions 2
+```
