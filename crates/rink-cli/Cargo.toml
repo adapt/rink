@@ -16,6 +16,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 clap = { workspace = true, features = ["env"] }
 rink-core.workspace = true
+rink-ergo.workspace = true
 rink-bonsai.workspace = true
 rink-inkling.workspace = true
 rink-tools.workspace = true

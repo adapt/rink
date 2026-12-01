@@ -374,9 +374,11 @@ async fn complete_request(
         ));
     }
     let mut text = String::new();
+    let mut reasoning = String::new();
     while let Some(event) = events.recv().await {
         match event {
             Output::Text(delta) => text.push_str(&delta),
+            Output::Reasoning(delta) => reasoning.push_str(&delta),
             Output::Failed(error) => return Err(error),
             Output::Finished {
                 reason,
@@ -384,6 +386,9 @@ async fn complete_request(
                 calls,
             } => {
                 let mut message = json!({"role":"assistant","content":text});
+                if !reasoning.is_empty() {
+                    message["reasoning_content"] = Value::String(reasoning);
+                }
                 if !calls.is_empty() {
                     if text.is_empty() {
                         message["content"] = Value::Null;
@@ -438,6 +443,10 @@ fn stream_reply(meta: Metadata, events: mpsc::Receiver<Output>, usage: bool) -> 
     let stream = stream::unfold(Some((meta, events)), move |state| async move {
         let (meta, mut events) = state?;
         let values = match events.recv().await {
+            Some(Output::Reasoning(text)) => {
+                let delta = meta.chunk(json!({"reasoning_content":text}), None);
+                return Some((vec![delta], Some((meta, events))));
+            }
             Some(Output::Text(text)) => {
                 let delta = meta.chunk(json!({"content":text}), None);
                 return Some((vec![delta], Some((meta, events))));

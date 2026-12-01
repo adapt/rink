@@ -114,6 +114,18 @@ pub struct Cuda {
 
 impl Cuda {
     pub fn new() -> Result<Self> {
+        Self::on_device(0)
+    }
+
+    pub fn device_count() -> Result<usize> {
+        ensure!(
+            unsafe { sys::is_culib_present() },
+            "CUDA driver unavailable"
+        );
+        Ok(usize::try_from(CudaContext::device_count()?)?)
+    }
+
+    pub fn on_device(ordinal: usize) -> Result<Self> {
         ensure!(
             unsafe { sys::is_culib_present() },
             "NVIDIA CUDA driver library is unavailable"
@@ -122,7 +134,7 @@ impl Cuda {
             unsafe { cudarc::nvrtc::sys::is_culib_present() },
             "CUDA NVRTC library is unavailable"
         );
-        let context = CudaContext::new(0)?;
+        let context = CudaContext::new(ordinal)?;
         let compute = context.compute_capability()?;
         ensure!(
             compute.0 >= 8,
@@ -590,3 +602,6 @@ unsafe impl Accelerator for Cuda {
         Ok(())
     }
 }
+
+mod collective;
+pub use collective::Collective;

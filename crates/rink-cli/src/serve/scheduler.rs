@@ -17,13 +17,14 @@ impl ServeModel for crate::models::loaded::Model {
     fn prefill_image_prefix(&mut self, tokens: &[u32], image: &Image) -> Result<()> {
         match self {
             Self::Inkling(model) => model.prefill_image_prefix(tokens, image),
-            Self::Bonsai(_) => anyhow::bail!("the selected model does not support image input"),
+            _ => anyhow::bail!("the selected model does not support image input"),
         }
     }
 }
 
 pub(super) enum Output {
     Text(String),
+    Reasoning(String),
     Finished {
         reason: &'static str,
         tokens: usize,
@@ -127,14 +128,14 @@ impl Active<'_> {
                 calls,
             )
         } else {
-            if let Some(text) = self
+            if let Some(delta) = self
                 .decoder
                 .push(token)
                 .context("parsing generated token")?
             {
                 // The sole sender keeps one slot for a terminal error or finish.
                 anyhow::ensure!(self.job.output.capacity() > 1, "client output buffer full");
-                match self.job.output.try_send(Output::Text(text)) {
+                match self.job.output.try_send(delta) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Closed(_)) => return Ok(true),
                     Err(mpsc::error::TrySendError::Full(_)) => {

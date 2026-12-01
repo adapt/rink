@@ -1,8 +1,10 @@
 use super::prompt::Prompt;
 use super::protocol::{ApiFunction, Message, Settings, history};
+use super::scheduler::Output;
 use crate::models::Kind;
 use anyhow::{Result, ensure};
 use rink_bonsai::chat as bonsai;
+use rink_ergo::chat as ergo;
 use rink_inkling::chat as inkling;
 use std::path::Path;
 use tokenizers::{
@@ -14,6 +16,7 @@ use tokenizers::{
 pub(super) enum Codec {
     Inkling(inkling::Codec),
     Bonsai(bonsai::Codec),
+    Ergo(ergo::Codec),
 }
 
 impl Codec {
@@ -30,6 +33,7 @@ impl Codec {
                 );
                 Ok(Self::Inkling(codec))
             }
+            Kind::Ergo => Ok(Self::Ergo(crate::ergo::codec(path)?)),
             Kind::Bonsai => Ok(Self::Bonsai(crate::bonsai::codec(path)?)),
         }
     }
@@ -45,9 +49,14 @@ impl Codec {
         } else {
             0
         };
-        let (turns, attachments) = history(messages, image_budget)?;
+        let (turns, attachments) = history(messages, image_budget, matches!(self, Self::Ergo(_)))?;
         let (tokens, header) = match self {
             Self::Inkling(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
+            Self::Ergo(c) => c.prompt_with_reasoning(
+                &turns,
+                &settings.tools,
+                messages.iter().filter_map(Message::assistant_reasoning),
+            ),
             Self::Bonsai(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
         }?;
         let mut prompt = Prompt::new(tokens, header);
@@ -60,6 +69,7 @@ impl Codec {
     pub fn is_stop(&self, token: u32) -> bool {
         match self {
             Self::Inkling(c) => token == c.eos(),
+            Self::Ergo(c) => c.is_stop(token),
             Self::Bonsai(c) => c.eos().contains(&token),
         }
     }
@@ -67,6 +77,7 @@ impl Codec {
     pub fn decoder(&self, settings: &Settings) -> ReplyDecoder<'_> {
         let (tokenizer, parser) = match self {
             Self::Inkling(c) => (c.tokenizer(), Parser::Inkling(c.parser())),
+            Self::Ergo(c) => (c.tokenizer(), Parser::Ergo(c.parser())),
             Self::Bonsai(c) => (
                 c.tokenizer(),
                 Parser::Bonsai(c.parser(settings.effort, &settings.tools)),
@@ -83,6 +94,7 @@ impl Codec {
 enum Parser {
     Inkling(inkling::ResponseParser),
     Bonsai(bonsai::ResponseParser),
+    Ergo(ergo::Parser),
 }
 
 pub(super) struct ReplyDecoder<'a> {
@@ -99,12 +111,27 @@ pub(super) struct ReplyDecoder<'a> {
 }
 
 impl ReplyDecoder<'_> {
-    pub fn push(&mut self, token: u32) -> Result<Option<String>> {
+    pub fn push(&mut self, token: u32) -> Result<Option<Output>> {
         let visible = match &mut self.parser {
             Parser::Inkling(p) => match p.push(token, self.tokenizer)? {
                 inkling::Event::Token(inkling::Channel::Text, _) => true,
                 inkling::Event::Token(_, _) => false,
                 inkling::Event::Boundary(_) => {
+                    self.text = self.tokenizer.decode_stream(true);
+                    false
+                }
+            },
+            Parser::Ergo(p) => match p.push(token, self.tokenizer)? {
+                ergo::Event::Visible => true,
+                ergo::Event::Hidden if p.thinking() => {
+                    return self
+                        .text
+                        .step(token)
+                        .map(|s| s.map(Output::Reasoning))
+                        .map_err(anyhow::Error::msg);
+                }
+                ergo::Event::Hidden => false,
+                ergo::Event::Boundary => {
                     self.text = self.tokenizer.decode_stream(true);
                     false
                 }
@@ -119,7 +146,10 @@ impl ReplyDecoder<'_> {
             },
         };
         if visible {
-            self.text.step(token).map_err(anyhow::Error::msg)
+            self.text
+                .step(token)
+                .map(|s| s.map(Output::Text))
+                .map_err(anyhow::Error::msg)
         } else {
             Ok(None)
         }
@@ -128,6 +158,7 @@ impl ReplyDecoder<'_> {
     pub fn finish(&mut self, settings: &Settings) -> Result<Vec<ApiFunction>> {
         let calls = match &mut self.parser {
             Parser::Inkling(p) => p.finish()?,
+            Parser::Ergo(p) => p.finish()?,
             Parser::Bonsai(p) => p.finish(self.tokenizer)?,
         };
         calls

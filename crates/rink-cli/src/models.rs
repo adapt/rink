@@ -6,6 +6,7 @@ use std::path::Path;
 pub enum Kind {
     Inkling,
     Bonsai,
+    Ergo,
 }
 impl Kind {
     pub fn detect(directory: &Path) -> Result<Self> {
@@ -18,8 +19,9 @@ impl Kind {
         {
             "inkling2_loop" => Ok(Self::Inkling),
             "prism_hadamard_qwen35" => Ok(Self::Bonsai),
+            "ergo" => Ok(Self::Ergo),
             other => bail!(
-                "unsupported model_type {other:?}; supported models: Inkling 2 Mini, Bonsai 2.5"
+                "unsupported model_type {other:?}; supported models: Inkling 2 Mini, Bonsai 2.5, Ergo"
             ),
         }
     }
@@ -34,6 +36,78 @@ pub mod loaded {
     pub enum Model {
         Inkling(Box<rink_inkling::Inkling<Device>>),
         Bonsai(Box<rink_bonsai::Bonsai<Device>>),
+        #[cfg(target_os = "linux")]
+        Ergo(Box<rink_ergo::Ergo>),
+    }
+    fn pool_pages(
+        device: &Device,
+        layout: rink_core::paged_kv::Layout,
+        cache_bytes: usize,
+        context: usize,
+        slots: usize,
+        requested: Option<usize>,
+    ) -> Result<usize> {
+        use rink_core::paged_kv::PAGE_TOKENS;
+        let row = layout.bytes_per_token();
+        if row == 0 {
+            return Ok(0);
+        }
+        let available = device
+            .recommended_memory()
+            .saturating_sub(device.allocated_memory()) as usize;
+        let private = cache_bytes - row * context;
+        // Leave room for device allocation rounding, page tables, and changes
+        // in shared workspace size as prompt shapes change.
+        let bytes = available
+            .saturating_sub(available / 20)
+            .saturating_sub(private.saturating_mul(slots));
+        let slab_limit = layout.max_tokens(device.max_buffer_bytes());
+        let max_pages = (bytes / row).min(slab_limit) / PAGE_TOKENS;
+        let pages = match requested {
+            Some(tokens) => {
+                anyhow::ensure!(
+                    tokens > 0 && tokens.div_ceil(PAGE_TOKENS) <= max_pages,
+                    "requested KV pool exceeds the available {} tokens",
+                    max_pages * PAGE_TOKENS
+                );
+                tokens.div_ceil(PAGE_TOKENS)
+            }
+            None => max_pages.min(context.div_ceil(PAGE_TOKENS).saturating_mul(slots)),
+        };
+        anyhow::ensure!(
+            pages > 0,
+            "insufficient memory for a KV pool and {slots} active chats"
+        );
+        Ok(pages)
+    }
+    fn check_slot(
+        device: &Device,
+        layout: rink_core::paged_kv::Layout,
+        cache_bytes: usize,
+        pool: Option<usize>,
+        capacity: usize,
+    ) -> Result<()> {
+        let mut needed = cache_bytes as u64;
+        if let Some(total) = pool {
+            anyhow::ensure!(
+                capacity <= total,
+                rink_core::InsufficientMemory(format!(
+                    "the request's {capacity}-token budget exceeds the {total}-token KV pool"
+                ))
+            );
+            needed -= (layout.bytes_per_token() * capacity) as u64;
+            needed += (capacity.div_ceil(rink_core::paged_kv::PAGE_TOKENS) * 4) as u64;
+        }
+        let available = device
+            .recommended_memory()
+            .saturating_sub(device.allocated_memory());
+        anyhow::ensure!(
+            needed <= available,
+            rink_core::InsufficientMemory(format!(
+                "the {capacity}-token sequence needs {needed} bytes of cache, {available} bytes available"
+            ))
+        );
+        Ok(())
     }
     impl Model {
         pub fn load(
@@ -63,6 +137,17 @@ pub mod loaded {
                     }
                     Ok(Self::Inkling(Box::new(m)))
                 }
+                Kind::Ergo => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        anyhow::ensure!(kv == KvCachePrecision::F16, "Ergo uses 16-bit KV storage");
+                        Ok(Self::Ergo(Box::new(rink_ergo::Ergo::load(
+                            device, directory, context, batch,
+                        )?)))
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    anyhow::bail!("Ergo requires Linux with NVIDIA CUDA")
+                }
                 Kind::Bonsai => {
                     crate::bonsai::validate(kv, batch)?;
                     Ok(Self::Bonsai(Box::new(
@@ -80,34 +165,20 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.accelerator(),
                 Self::Bonsai(m) => m.accelerator(),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.accelerator(),
             }
         }
         pub fn accelerator_mut(&mut self) -> &mut Device {
             match self {
                 Self::Inkling(m) => m.accelerator_mut(),
                 Self::Bonsai(m) => m.accelerator_mut(),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.accelerator_mut(),
             }
         }
         pub fn device_name(&self) -> &str {
             self.accelerator().name()
-        }
-        fn kv_layout(&self) -> rink_core::paged_kv::Layout {
-            match self {
-                Self::Inkling(m) => m.kv_layout(),
-                Self::Bonsai(m) => m.kv_layout(),
-            }
-        }
-        fn cache_bytes(&self, tokens: usize) -> Result<usize> {
-            match self {
-                Self::Inkling(m) => m.cache_bytes(tokens),
-                Self::Bonsai(m) => m.config().text_config.cache_bytes(tokens),
-            }
-        }
-        fn set_kv_pool(&mut self, pages: Option<usize>) -> Result<()> {
-            match self {
-                Self::Inkling(m) => m.set_kv_pool(pages),
-                Self::Bonsai(m) => m.set_kv_pool(pages),
-            }
         }
         pub fn enable_kv_pool(
             &mut self,
@@ -115,47 +186,48 @@ pub mod loaded {
             slots: usize,
             requested: Option<usize>,
         ) -> Result<usize> {
-            use rink_core::paged_kv::PAGE_TOKENS;
-            self.set_kv_pool(None)?;
-            let layout = self.kv_layout();
-            let row = layout.bytes_per_token();
-            if row == 0 {
-                return Ok(0);
-            }
-            let device = self.accelerator();
-            let available = device
-                .recommended_memory()
-                .saturating_sub(device.allocated_memory()) as usize;
-            let private = self.cache_bytes(context)? - row * context;
-            // Leave room for device allocation rounding, page tables, and changes
-            // in shared workspace size as prompt shapes change.
-            let bytes = available
-                .saturating_sub(available / 20)
-                .saturating_sub(private.saturating_mul(slots));
-            let slab_limit = layout.max_tokens(device.max_buffer_bytes());
-            let max_pages = (bytes / row).min(slab_limit) / PAGE_TOKENS;
-            let pages = match requested {
-                Some(tokens) => {
-                    anyhow::ensure!(
-                        tokens > 0 && tokens.div_ceil(PAGE_TOKENS) <= max_pages,
-                        "requested KV pool exceeds the available {} tokens",
-                        max_pages * PAGE_TOKENS
-                    );
-                    tokens.div_ceil(PAGE_TOKENS)
+            let pages = match self {
+                Self::Inkling(m) => {
+                    m.set_kv_pool(None)?;
+                    let pages = pool_pages(
+                        m.accelerator(),
+                        m.kv_layout(),
+                        m.cache_bytes(context)?,
+                        context,
+                        slots,
+                        requested,
+                    )?;
+                    if pages > 0 {
+                        m.set_kv_pool(Some(pages))?;
+                    }
+                    pages
                 }
-                None => max_pages.min(context.div_ceil(PAGE_TOKENS).saturating_mul(slots)),
+                Self::Bonsai(m) => {
+                    m.set_kv_pool(None)?;
+                    let pages = pool_pages(
+                        m.accelerator(),
+                        m.kv_layout(),
+                        m.config().text_config.cache_bytes(context)?,
+                        context,
+                        slots,
+                        requested,
+                    )?;
+                    if pages > 0 {
+                        m.set_kv_pool(Some(pages))?;
+                    }
+                    pages
+                }
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => return m.enable_pool(slots, requested),
             };
-            anyhow::ensure!(
-                pages > 0,
-                "insufficient memory for a KV pool and {slots} active chats"
-            );
-            self.set_kv_pool(Some(pages))?;
-            Ok(pages * PAGE_TOKENS)
+            Ok(pages * rink_core::paged_kv::PAGE_TOKENS)
         }
         pub fn prefill_batch_limit(&self) -> usize {
             match self {
                 Self::Inkling(m) => m.prefill_batch_limit(),
                 Self::Bonsai(m) => m.prefill_batch_limit(),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.prefill_batch_limit(),
             }
         }
         pub fn prefill_progress(
@@ -172,6 +244,12 @@ pub mod loaded {
                     _ => {}
                 }),
                 Self::Bonsai(m) => m.prefill_greedy_with_progress(tokens, progress),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => {
+                    let token = m.prefill_greedy(tokens)?;
+                    progress(tokens.len());
+                    Ok(token)
+                }
             }
         }
     }
@@ -180,87 +258,100 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.context_capacity(),
                 Self::Bonsai(m) => m.context_capacity(),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.context_capacity(),
             }
         }
         fn position(&self) -> usize {
             match self {
                 Self::Inkling(m) => m.position(),
                 Self::Bonsai(m) => m.position(),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.position(),
             }
         }
         fn reset(&mut self) -> Result<()> {
             match self {
                 Self::Inkling(m) => m.reset(),
                 Self::Bonsai(m) => m.reset(),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.reset(),
             }
         }
         fn step(&mut self, token: u32) -> Result<Vec<f32>> {
             match self {
                 Self::Inkling(m) => m.step(token),
                 Self::Bonsai(m) => m.step(token),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.step(token),
             }
         }
         fn step_greedy(&mut self, token: u32) -> Result<u32> {
             match self {
                 Self::Inkling(m) => m.step_greedy(token),
                 Self::Bonsai(m) => m.step_greedy(token),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.step_greedy(token),
             }
         }
         fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
             match self {
                 Self::Inkling(m) => m.prefill(tokens),
                 Self::Bonsai(m) => m.prefill(tokens),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.prefill(tokens),
             }
         }
         fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
             match self {
                 Self::Inkling(m) => m.prefill_greedy(tokens),
                 Self::Bonsai(m) => m.prefill_greedy(tokens),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.prefill_greedy(tokens),
             }
         }
     }
     impl MultiSequenceModel for Model {
         fn reserve_slot(&mut self, slot: usize, capacity: usize) -> Result<()> {
-            let mut needed = self.cache_bytes(capacity)? as u64;
-            let pool = match self {
-                Self::Inkling(m) => m.paged_capacity(),
-                Self::Bonsai(m) => m.paged_capacity(),
-            };
-            if let Some(total) = pool {
-                anyhow::ensure!(
-                    capacity <= total,
-                    rink_core::InsufficientMemory(format!(
-                        "the request's {capacity}-token budget exceeds the {total}-token KV pool"
-                    ))
-                );
-                needed -= (self.kv_layout().bytes_per_token() * capacity) as u64;
-                needed += (capacity.div_ceil(rink_core::paged_kv::PAGE_TOKENS) * 4) as u64;
-            }
-            let device = self.accelerator();
-            let available = device
-                .recommended_memory()
-                .saturating_sub(device.allocated_memory());
-            anyhow::ensure!(
-                needed <= available,
-                rink_core::InsufficientMemory(format!(
-                    "the {capacity}-token sequence needs {needed} bytes of cache, {available} bytes available"
-                ))
-            );
             match self {
-                Self::Inkling(m) => m.reserve_slot(slot, capacity),
-                Self::Bonsai(m) => m.reserve_slot(slot, capacity),
+                Self::Inkling(m) => {
+                    check_slot(
+                        m.accelerator(),
+                        m.kv_layout(),
+                        m.cache_bytes(capacity)?,
+                        m.paged_capacity(),
+                        capacity,
+                    )?;
+                    m.reserve_slot(slot, capacity)
+                }
+                Self::Bonsai(m) => {
+                    check_slot(
+                        m.accelerator(),
+                        m.kv_layout(),
+                        m.config().text_config.cache_bytes(capacity)?,
+                        m.paged_capacity(),
+                        capacity,
+                    )?;
+                    m.reserve_slot(slot, capacity)
+                }
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.reserve_slot(slot, capacity),
             }
         }
         fn release_slot(&mut self, slot: usize) {
             match self {
                 Self::Inkling(m) => m.release_slot(slot),
                 Self::Bonsai(m) => m.release_slot(slot),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.release_slot(slot),
             }
         }
         fn select_slot(&mut self, slot: usize) -> Result<()> {
             match self {
                 Self::Inkling(m) => m.select_slot(slot),
                 Self::Bonsai(m) => m.select_slot(slot),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.select_slot(slot),
             }
         }
         fn snapshot_prefix(
@@ -270,18 +361,24 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.snapshot_prefix(budget),
                 Self::Bonsai(m) => m.snapshot_prefix(budget),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.snapshot_prefix(budget),
             }
         }
         fn restore_prefix(&mut self, state: &rink_core::paged_kv::PrefixState) -> Result<bool> {
             match self {
                 Self::Inkling(m) => m.restore_prefix(state),
                 Self::Bonsai(m) => m.restore_prefix(state),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.restore_prefix(state),
             }
         }
         fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<()> {
             match self {
                 Self::Inkling(m) => m.prefill_prefix(tokens),
                 Self::Bonsai(m) => m.prefill_prefix(tokens),
+                #[cfg(target_os = "linux")]
+                Self::Ergo(m) => m.prefill_prefix(tokens),
             }
         }
     }

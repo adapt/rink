@@ -7,6 +7,8 @@ use rink_cuda::Cuda as Device;
 use rink_metal::Metal as Device;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bonsai;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod ergo;
 mod models;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
@@ -398,6 +400,17 @@ fn main() -> Result<()> {
             }
         }
         Command::Inspect { model } => {
+            if models::Kind::detect(&model)? == models::Kind::Ergo {
+                let c = rink_ergo::config::Config::load(&model)?;
+                println!(
+                    "Amazon Ergo MXFP4, {} layers, {} of {} routed experts per token, {} token context",
+                    c.num_hidden_layers,
+                    c.num_experts_per_tok,
+                    c.num_experts,
+                    c.max_position_embeddings
+                );
+                return Ok(());
+            }
             if models::Kind::detect(&model)? == models::Kind::Bonsai {
                 let c = rink_bonsai::Config::load(model.join("config.json"))?;
                 let t = &c.text_config;
@@ -493,6 +506,17 @@ fn main() -> Result<()> {
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
+                if models::Kind::detect(&model)? == models::Kind::Ergo {
+                    return ergo::chat(
+                        &model,
+                        max_tokens,
+                        context,
+                        show_thinking,
+                        tools,
+                        kv_cache,
+                        prefill_batch,
+                    );
+                }
                 if models::Kind::detect(&model)? == models::Kind::Bonsai {
                     bonsai::validate(kv_cache, prefill_batch)?;
                     return bonsai::chat(
@@ -554,6 +578,19 @@ fn generate(
     kv_cache: KvCachePrecision,
     prefill_batch: Option<usize>,
 ) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if models::Kind::detect(&directory)? == models::Kind::Ergo {
+        ensure!(image.is_none(), "Ergo accepts text only");
+        return ergo::generate(
+            &directory,
+            &prompt,
+            max_tokens,
+            context,
+            raw,
+            kv_cache,
+            prefill_batch,
+        );
+    }
     if models::Kind::detect(&directory)? == models::Kind::Bonsai {
         bonsai::validate(kv_cache, prefill_batch)?;
         ensure!(image.is_none(), "Bonsai image input is not implemented yet");

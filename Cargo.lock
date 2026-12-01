@@ -1109,6 +1109,7 @@ dependencies = [
  "rink-bonsai",
  "rink-core",
  "rink-cuda",
+ "rink-ergo",
  "rink-inkling",
  "rink-metal",
  "rink-tools",
@@ -1138,6 +1139,20 @@ version = "0.1.0"
 dependencies = [
  "cudarc",
  "rink-core",
+]
+
+[[package]]
+name = "rink-ergo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "rink-core",
+ "rink-cuda",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tokenizers",
 ]
 
 [[package]]

@@ -145,6 +145,8 @@ pub(super) enum Message {
     Assistant {
         content: Option<Text>,
         #[serde(default)]
+        reasoning_content: Option<Text>,
+        #[serde(default)]
         tool_calls: Vec<HistoricalCall>,
     },
     Tool {
@@ -169,26 +171,48 @@ pub(super) struct ApiFunction {
     pub arguments: String,
 }
 
+impl Message {
+    pub(super) fn assistant_reasoning(&self) -> Option<&str> {
+        if let Self::Assistant {
+            reasoning_content, ..
+        } = self
+        {
+            Some(reasoning_content.as_ref().map_or("", |t| t.0.as_str()))
+        } else {
+            None
+        }
+    }
+}
 pub(super) fn history(
     messages: &[Message],
     image_budget: usize,
+    order_results: bool,
 ) -> Result<(Vec<ChatTurn<'_>>, Vec<Attachment>)> {
     let mut attachments = Vec::new();
     let mut remaining = image_budget;
     let mut turns = Vec::with_capacity(messages.len());
     let mut pending = HashMap::new();
+    let mut result_order = Vec::new();
     for message in messages {
         if let Message::Tool {
             tool_call_id,
             content,
         } = message
         {
-            let name = pending
+            let (order, name) = pending
                 .remove(tool_call_id.as_str())
                 .context("tool_call_id does not match an outstanding call")?;
             if let Some(ChatTurn::ToolResults(results)) = turns.last_mut() {
-                results.push((name, &content.0));
+                let i = if order_results {
+                    result_order.partition_point(|&x| x < order)
+                } else {
+                    results.len()
+                };
+                results.insert(i, (name, &content.0));
+                result_order.insert(i, order);
             } else {
+                result_order.clear();
+                result_order.push(order);
                 turns.push(ChatTurn::ToolResults(vec![(name, &content.0)]));
             }
             continue;
@@ -222,6 +246,7 @@ pub(super) fn history(
             Message::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 ensure!(
                     content.is_some() || !tool_calls.is_empty(),
@@ -233,7 +258,9 @@ pub(super) fn history(
                     ensure!(valid_tool_name(name), "invalid function name in history");
                     ensure!(
                         !call.id.is_empty()
-                            && pending.insert(call.id.as_str(), name.as_str()).is_none(),
+                            && pending
+                                .insert(call.id.as_str(), (calls.len(), name.as_str()))
+                                .is_none(),
                         "empty or duplicate tool call ID"
                     );
                     let arguments = serde_json::from_str(&call.function.arguments)

@@ -58,14 +58,36 @@ struct Layer<B> {
 pub struct PrefixState {
     pages: Vec<(u32, Arc<()>)>,
     private: Vec<Vec<u8>>,
+    peers: Vec<PrefixState>,
+    host_state: Vec<u8>,
 }
 
 impl PrefixState {
+    /// Attach model-owned CPU state and the other ranks’ page identities.
+    pub fn with_peers(mut self, peers: Vec<Self>, host_state: Vec<u8>) -> Result<Self> {
+        ensure!(
+            peers
+                .iter()
+                .all(|p| p.tokens() == self.tokens() && p.peers.is_empty()),
+            "inconsistent distributed prefix length"
+        );
+        self.peers = peers;
+        self.host_state = host_state;
+        Ok(self)
+    }
+    pub fn host_state(&self) -> &[u8] {
+        &self.host_state
+    }
+    pub fn ranks(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.peers)
+    }
     pub fn tokens(&self) -> usize {
         self.pages.len() * PAGE_TOKENS
     }
     pub fn bytes(&self) -> usize {
-        self.private.iter().map(Vec::len).sum::<usize>()
+        self.host_state.len()
+            + self.peers.iter().map(Self::bytes).sum::<usize>()
+            + self.private.iter().map(Vec::len).sum::<usize>()
             + self.pages.len() * std::mem::size_of::<(u32, Arc<()>)>()
     }
 }
@@ -145,6 +167,13 @@ impl<B: Buffer> PagePool<B> {
             .gpu
             .as_ref()
             .unwrap_or(&self.identity)
+    }
+    pub fn allocated_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| l.buffers.is_some())
+            .map(|l| 2 * l.bytes)
+            .sum()
     }
     pub fn capacity(&self) -> usize {
         self.total * PAGE_TOKENS
@@ -314,7 +343,12 @@ impl<B: Buffer> PagePool<B> {
                 (id, marker)
             })
             .collect();
-        Ok(Some(PrefixState { pages, private }))
+        Ok(Some(PrefixState {
+            pages,
+            private,
+            peers: Vec::new(),
+            host_state: Vec::new(),
+        }))
     }
 
     pub fn restore<A: Accelerator<Buffer = B>>(

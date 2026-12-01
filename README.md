@@ -8,8 +8,9 @@ Each model has its own Rust crate, configuration, and accelerator kernels.
 | --- | --- | --- |
 | Inkling 2 Mini | Text and images | Bash and file reading |
 | [Bonsai 2.5 27B](https://prismml.com/news/bonsai-2-5-27b) | Text | Bash and file reading |
+| [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) | Text | Bash and file reading |
 
-Both models use the same forward pass and paged KV cache on Metal and CUDA.
+Inkling and Bonsai use the same forward pass and paged KV cache on Metal and CUDA.
 Full-model throughput and long-context attention timings are available for
 both platforms. [NVIDIA A100](benchmarks/cuda-a100.md) · [Apple M4 Max](benchmarks/paged-kv.md)
 
@@ -19,7 +20,7 @@ both platforms. [NVIDIA A100](benchmarks/cuda-a100.md) · [Apple M4 Max](benchma
 - On Linux, install a C++ compiler and Python 3 for the build, and the NVIDIA driver and CUDA 12 NVRTC library for execution. The GPU selects the native instruction set when the model loads.
 - A Rust toolchain with support for edition 2024.
 - The Hugging Face CLI (`hf`) to download the model files.
-- About 20 GB of disk space for the model files.
+- About 20 GB of disk space for Inkling. Bonsai needs 8.6 GB. Ergo needs 626 GB for its weights.
 
 Use a Mac with 48 GB or more unified memory for the default chat settings.
 For a 32 GB Mac, use the smaller context below.
@@ -60,6 +61,28 @@ cargo run --release -- chat --model checkpoints/bonsai-2.5-27b
 The Bonsai download needs 8.6 GB of disk space. rink reads its packed weights
 directly. Python and MLX are not needed to run it. See the
 [Bonsai notes](models/bonsai/README.md) for supported features and validation.
+
+## Run Amazon Ergo on CUDA
+
+The published checkpoint fits on a single eight-H200 machine. Rink shards the
+attention heads, dense projections, vocabulary, and routed experts across the
+visible GPUs. Install the NVIDIA driver, CUDA 12 NVRTC and cuBLAS, and NCCL 2.
+The checkpoint stores routed experts in MXFP4. Rink reads the packed weights
+directly and uses BF16 for the dense projections and KV cache.
+
+```sh
+hf download Amazon-FMR/Ergo \
+  --revision 5700ec7df58ec686f71aff5705e640c03aa530f9 \
+  --include 'config.json' 'tokenizer.json' 'model*.safetensors' 'model.safetensors.index.json' \
+  --local-dir checkpoints/Ergo
+export RINK_API_KEY="$(openssl rand -hex 32)"
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 cargo run --release -- serve \
+  --model checkpoints/Ergo --context 262144 --max-active 2
+```
+
+Use `Ergo` as the API model ID. Chat Completions returns Ergo's thinking in
+`reasoning_content` and its final answer in `content`, including in streaming
+deltas. Clients can replay both fields in the assistant message on later turns.
 
 ## Serve concurrent chats
 
@@ -165,7 +188,7 @@ Enter one message per line. Replies appear as the model generates them.
 
 Chat uses a 262,144-token context, a 16,384-token reply limit, and effort `0.9` by default.
 The reply limit includes reasoning tokens. The context limit covers the full conversation.
-Chat, generate, bench, and serve use the same paged KV cache on both models. A single
+Chat, generate, bench, and serve share each model’s paged KV implementation. A single
 conversation draws pages from a pool sized for its configured context. Every
 full-attention read and write uses the same page-table kernels, including when
 all its pages happen to be consecutive. `/reset` returns its pages for reuse.
@@ -188,7 +211,7 @@ in 48 GB of unified memory.
 
 ## Tools
 
-Both models support Bash and text file reading. Inkling also supports image reading.
+All three models support Bash and text file reading. Inkling also supports image reading.
 
 Enable file reading and Bash:
 
