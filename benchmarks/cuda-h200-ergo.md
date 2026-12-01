@@ -2,6 +2,24 @@
 
 Measured December 1, 2026 on a GCP `a3-ultragpu-8g` with eight NVSwitch-connected H200s and NVIDIA driver 595.91.07. Rink revision `cdb68e3` loaded all 64 layers of the published MXFP4 checkpoint. The server used 1,024-token prefill batches, two active slots, a 262,144-token context per slot, and a 524,288-token shared KV pool. [Checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
 
+## Cold prompts and concurrent decode
+
+On the same eight H200s, `9809cbd` used 4,096-token idle prefill batches and up to 192 prompt tokens between pairs of decode steps when another request was streaming. The baseline was `62c953d`. Both runs used the full checkpoint, two 262,144-token slots and 524,288 shared KV tokens.
+
+| Prompt tokens | First token before | First token after | Prompt tok/s before | Prompt tok/s after | Decode tok/s before | Decode tok/s after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,394 | 0.990 s | 0.567 s | 1,409 | 2,461 | 39.6 | 52.8 |
+| 5,835 | 2.810 s | 1.552 s | 2,077 | 3,760 | 39.5 | 52.4 |
+| 30,075 | 14.250 s | 8.128 s | 2,111 | 3,700 | 38.1 | 50.7 |
+
+Each row covers two loopback streaming requests per release, each with 96 generated tokens and zero cached tokens. Time to first token is the mean time to the first nonempty content or reasoning delta. Prompt throughput divides the prompt length by this time. Decode throughput is the mean rate for the following 95 tokens. These runs used the text generator below with each prompt prefixed by `Quarry trial {run} {shape}. `, for run 0 or 1 and shape `medium`, `long` or `long_context`.
+
+With another chat already generating, a cold 17,571-token prompt reached its first output in **15.70 s**, down from 71.87 s (4.6×). The existing chat delivered 11.9 nonempty deltas/s during that prefill, up from 7.7. The p95 gap between deltas went from 134 to 151 ms, and the longest gap fell from 298 to 186 ms. Once both chats were decoding, the new request generated 26.0 tokens/s, up from 19.7. This was one overlap run per release, starting the second request after the companion stream produced its first delta.
+
+Ergo packs routed activations once for reuse by the expert projection tiles. Decode replays per-GPU graphs and uses direct peer reductions on supported NVLink topologies. Global attention continues to use the page table. Prefix snapshots copy only the live sliding window, and serving reuses each slot’s private KV allocation between requests. A 7,059-token follow-up restored 7,040 tokens after its sliding-window ring had wrapped.
+
+The CUDA fixture passed its independent reference-logit and greedy-token checks on one and eight GPUs. Slot interleaving, release and reuse, prefix forks and pool replacement were also checked. Floating-point reduction order changed, and generated text in the throughput runs differed across releases. The deployed service passed concurrent streaming and non-streaming chats, a weather tool call and its result, bearer authentication, and a public HTTPS completion through Cloudflare.
+
 ## CUDA tuning on the full checkpoint
 
 Rink `62c953d` repacks the MXFP4 expert weights once at load, reuses fragments across larger tensor-core tiles during prefill, and replays rank-local CUDA graphs during decode. Each decode uploads the selected slot’s position, current page table, and KV addresses. NCCL reductions run between the graphs.
