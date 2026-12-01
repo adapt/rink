@@ -246,7 +246,19 @@ pub mod loaded {
                 Self::Bonsai(m) => m.prefill_greedy_with_progress(tokens, progress),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => {
-                    let token = m.prefill_greedy(tokens)?;
+                    anyhow::ensure!(
+                        tokens.len() <= m.context_capacity().saturating_sub(m.position()),
+                        "Ergo context exceeded"
+                    );
+                    let mut chunks = tokens.chunks(m.prefill_batch_limit());
+                    let last = chunks
+                        .next_back()
+                        .ok_or_else(|| anyhow::anyhow!("empty Ergo prompt"))?;
+                    for (i, chunk) in chunks.enumerate() {
+                        m.prefill_prefix(chunk)?;
+                        progress((i + 1) * m.prefill_batch_limit());
+                    }
+                    let token = m.prefill_greedy(last)?;
                     progress(tokens.len());
                     Ok(token)
                 }

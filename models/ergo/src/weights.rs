@@ -37,7 +37,7 @@ impl Loader<'_> {
             let bytes = data.len() / self.ranks;
             data = &data[self.rank * bytes..(self.rank + 1) * bytes];
         }
-        Ok(self.gpu.upload(data)?)
+        self.gpu.upload(data)
     }
     fn vector(&mut self, name: &str, width: usize) -> Result<B> {
         self.tensor(name, Dtype::F32, &[width], false)
@@ -77,7 +77,7 @@ impl Loader<'_> {
                 bytes.extend_from_slice(&src[2 * (base + input.start)..2 * (base + input.end)]);
             }
         }
-        Ok(self.gpu.upload(&bytes)?)
+        self.gpu.upload(&bytes)
     }
     fn qkv(&mut self, c: &Config) -> Result<B> {
         let q = c.num_attention_heads * c.head_dim;
@@ -95,7 +95,7 @@ impl Loader<'_> {
                 &t.data()[(start + rows.start) * stride..(start + rows.end) * stride],
             );
         }
-        Ok(self.gpu.upload(&bytes)?)
+        self.gpu.upload(&bytes)
     }
     fn mlp(&mut self, width: usize, hidden: usize, shared: bool) -> Result<Dense> {
         let rows = self.rows(width);
