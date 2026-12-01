@@ -83,6 +83,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 cargo run --release -- serve \
 Use `Ergo` as the API model ID. Chat Completions returns Ergo's thinking in
 `reasoning_content` and its final answer in `content`, including in streaming
 deltas. Clients can replay both fields in the assistant message on later turns.
+[Eight-H200 throughput and validation](benchmarks/cuda-h200-ergo.md)
 
 ## Serve concurrent chats
 
