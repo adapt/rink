@@ -18,6 +18,7 @@ fn tensor_attention_handles_masked_tails_ring_wrap_and_fragmented_pages() -> Res
     for (local, position, capacity) in [
         (false, 0usize, 512usize),
         (false, 251, 512),
+        (false, 1531, 1792),
         (true, 125, 256),
         (true, 1029, 256),
     ] {
@@ -66,7 +67,7 @@ fn tensor_attention_handles_masked_tails_ring_wrap_and_fragmented_pages() -> Res
             let mut results = Vec::new();
             for (name, tile, threads) in [
                 ("attention_partition_prefetch", 1usize, 256),
-                ("attention_prompt_tensor", 16, 128),
+                ("attention_prompt_tensor", if local { 16 } else { 64 }, 128),
             ] {
                 let out = dev.upload(bytemuck::cast_slice(&vec![f32::NAN; len + 32]))?;
                 let args = [&out, &q, &cached, &cached, &k, &v, &rel, &profiles];
@@ -95,5 +96,69 @@ fn tensor_attention_handles_masked_tails_ring_wrap_and_fragmented_pages() -> Res
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA and cuBLAS"]
+fn split_bf16_dense_projection_preserves_activation_residuals_and_offset() -> Result<()> {
+    let mut dev = Cuda::new()?;
+    if !dev.has_bf16_matmul() {
+        return Ok(());
+    }
+    let kernels = Kernels::compile(&mut dev)?;
+    let (batch, rows, cols, offset) = (35usize, 33usize, 64usize, 2usize);
+    // Adjacent large terms nearly cancel. Rounding the inputs to a single BF16
+    // would erase much of the result. Poison the unused prefix and output guard.
+    let mut inputs = vec![f32::NAN; offset];
+    inputs.extend((0..batch * cols).map(|i| 100.0 + (i * 13 % 97) as f32 / 1000.));
+    let weights: Vec<_> = (0..rows * cols)
+        .map(|i| {
+            let w = ((i / 2 * 7 % 23) + 1) as f32 / 16.;
+            half::bf16::from_f32(if i % 2 == 0 { w } else { -w }).to_bits()
+        })
+        .collect();
+    let input = dev.upload(bytemuck::cast_slice(&inputs))?;
+    let weight = dev.upload(bytemuck::cast_slice(&weights))?;
+    let split = dev.allocate(batch * cols * 6)?;
+    let products = dev.allocate(batch * rows * 12)?;
+    let output = dev.upload(bytemuck::cast_slice(&vec![f32::NAN; batch * rows + 1]))?;
+    // SAFETY: each writable buffer is disjoint. The kernels cover all logical
+    // elements of the three input and output planes, including the partial tile.
+    unsafe {
+        kernels.run(
+            &mut dev,
+            "dense_split_bf16",
+            &[&split, &input],
+            Params::new(&[batch * cols, offset], &[]),
+            batch * cols / 2,
+            128,
+        )?;
+        dev.bf16_matmul(&products, &weight, &split, [3 * batch, rows, cols])?;
+        kernels.run(
+            &mut dev,
+            "dense_merge_f32",
+            &[&output, &products],
+            Params::new(&[batch * rows], &[]),
+            batch * rows,
+            128,
+        )?;
+    }
+    let bytes = dev.read(&output)?;
+    let mut result = bytes
+        .chunks_exact(4)
+        .map(|x| f32::from_le_bytes(x.try_into().unwrap()));
+    for input in inputs[offset..].chunks_exact(cols) {
+        for row in weights.chunks_exact(cols) {
+            let reference: f64 = row
+                .iter()
+                .zip(input)
+                .map(|(w, x)| f64::from(half::bf16::from_bits(*w).to_f32()) * f64::from(*x))
+                .sum();
+            let actual = f64::from(result.next().unwrap());
+            assert!((actual - reference).abs() < 1e-5, "{actual} vs {reference}");
+        }
+    }
+    assert!(result.next().unwrap().is_nan());
     Ok(())
 }

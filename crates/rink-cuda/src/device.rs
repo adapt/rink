@@ -1,5 +1,6 @@
 use crate::graph::{Graph, Launch};
 use cudarc::{
+    cublas::{self, CudaBlas},
     driver::{CudaContext, CudaEvent, CudaStream, result, sys},
     nvrtc::{CompileOptions, compile_ptx_with_opts},
 };
@@ -92,6 +93,7 @@ pub struct CudaKernel {
 }
 
 pub struct Cuda {
+    blas: Option<CudaBlas>,
     // Keep a bounded cache for the two default serving slots. Other slots
     // can reuse either entry after all bindings and launch parameters update.
     graphs: [Option<Graph>; 2],
@@ -129,7 +131,13 @@ impl Cuda {
         let name = context.name()?;
         let (_, total) = result::mem_get_info()?;
         let stream = context.new_stream()?;
+        let blas = if unsafe { cublas::sys::is_culib_present() } {
+            Some(CudaBlas::new(stream.clone())?)
+        } else {
+            None
+        };
         Ok(Self {
+            blas,
             graphs: [None, None],
             recording: None,
             commands: Vec::new(),
@@ -224,6 +232,13 @@ impl Cuda {
             }),
         })
     }
+    fn begin_encoding(&mut self) -> Result<Option<Instant>> {
+        let cpu_start = self.profiling.then(Instant::now);
+        if self.profiling && self.start.is_none() {
+            self.start = Some(self.event()?);
+        }
+        Ok(cpu_start)
+    }
     fn event(&self) -> Result<CudaEvent> {
         Ok(self
             .owner
@@ -273,6 +288,77 @@ unsafe impl Accelerator for Cuda {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    fn has_bf16_matmul(&self) -> bool {
+        self.blas.is_some()
+    }
+    unsafe fn bf16_matmul(
+        &mut self,
+        output: &CudaBuffer,
+        weights: &CudaBuffer,
+        input: &CudaBuffer,
+        [batch, rows, cols]: [usize; 3],
+    ) -> Result<()> {
+        use cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
+        self.flush_graph()?;
+        let cpu_start = self.begin_encoding()?;
+        self.owner.stream.context().bind_to_thread()?;
+        for (buffer, n, m, bytes) in [
+            (output, batch, rows, 4),
+            (weights, rows, cols, 2),
+            (input, batch, cols, 2),
+        ] {
+            self.check_buffer(buffer)?;
+            ensure!(
+                n > 0 && m > 0 && n <= buffer.len / bytes / m,
+                "GEMM exceeds CUDA buffer"
+            );
+        }
+        let blas = self
+            .blas
+            .as_ref()
+            .ok_or_else(|| rink_core::Error::msg("cuBLAS unavailable"))?;
+        let (batch, rows, cols) = (
+            i32::try_from(batch)?,
+            i32::try_from(rows)?,
+            i32::try_from(cols)?,
+        );
+        let begin = self.kernels.is_some().then(|| self.event()).transpose()?;
+        // Column-major cuBLAS sees W transposed and the row-major input as K x batch.
+        unsafe {
+            cublas::result::gemm_ex(
+                *blas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                rows,
+                batch,
+                cols,
+                (&1f32 as *const f32).cast(),
+                weights.ptr as *const _,
+                cudaDataType::CUDA_R_16BF,
+                cols,
+                input.ptr as *const _,
+                cudaDataType::CUDA_R_16BF,
+                cols,
+                (&0f32 as *const f32).cast(),
+                output.ptr as *mut _,
+                cudaDataType::CUDA_R_32F,
+                rows,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )?;
+        }
+        self.owner.pending.set(true);
+        self.stats.dispatches += 1;
+        if let Some(begin) = begin {
+            let end = self.event()?;
+            self.samples
+                .push((Rc::from("cuBLAS::bf16_matmul"), begin, end));
+        }
+        if let Some(start) = cpu_start {
+            self.stats.encoding_seconds += start.elapsed().as_secs_f64();
+        }
+        Ok(())
     }
     fn begin_decode(&mut self, slot: usize) -> Result<()> {
         self.flush_graph()?;
@@ -383,10 +469,7 @@ unsafe impl Accelerator for Cuda {
         if threads == 0 {
             return Ok(());
         }
-        let cpu_start = self.profiling.then(Instant::now);
-        if self.profiling && self.start.is_none() {
-            self.start = Some(self.event()?);
-        }
+        let cpu_start = self.begin_encoding()?;
         if self.recording.is_some() {
             // Model kernels share fifteen optional buffer bindings and one
             // by-value Params block. Other user kernels can use any launch ABI.

@@ -2899,9 +2899,20 @@ fn native_prefill_experts_preserve_sparse_tiles_and_guards() {
                     let max_tiles = (batch * top + 31 * experts) / 32;
                     let tiles = d.allocate((1 + 2 * max_tiles) * 4).unwrap();
                     let cuda_name = name.replace("expert_prefill_", "expert_cuda_");
+                    let packed = d.allocate(values.len() * 6).unwrap();
                     d.write(&output, 0, bytemuck::cast_slice(&poison)).unwrap();
                     // SAFETY: 32-slot tiles partition the same routes used by the reference above.
                     unsafe {
+                        kernels
+                            .run(
+                                &mut d,
+                                "dense_split_bf16",
+                                &[&packed, &input],
+                                Params::new(&[values.len(), 0], &[]),
+                                values.len() / 2,
+                                128,
+                            )
+                            .unwrap();
                         kernels
                             .run(
                                 &mut d,
@@ -2917,7 +2928,7 @@ fn native_prefill_experts_preserve_sparse_tiles_and_guards() {
                                 &mut d,
                                 &cuda_name,
                                 &[
-                                    &output, &weights, &scales, &factors, &input, &groups, &tiles,
+                                    &output, &weights, &scales, &factors, &packed, &groups, &tiles,
                                     &pairs,
                                 ],
                                 Params::new(

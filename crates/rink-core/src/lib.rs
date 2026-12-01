@@ -84,6 +84,24 @@ pub unsafe trait Accelerator {
     type Kernel;
     fn kind(&self) -> AcceleratorKind;
     fn name(&self) -> &str;
+    /// Whether the ordered stream supports native BF16 matrix multiplication.
+    fn has_bf16_matmul(&self) -> bool {
+        false
+    }
+    /// Multiply row-major `input[batch, cols]` by transposed `weights[rows, cols]` into FP32 output.
+    ///
+    /// # Safety
+    /// Inputs must be initialized BF16 matrices in row-major order. The FP32 output
+    /// must be large enough and must not overlap either input.
+    unsafe fn bf16_matmul(
+        &mut self,
+        _output: &Self::Buffer,
+        _weights: &Self::Buffer,
+        _input: &Self::Buffer,
+        _shape: [usize; 3],
+    ) -> Result<()> {
+        bail!("native BF16 matmul is unavailable")
+    }
     /// Hint that a recurring single-token dispatch sequence starts here.
     /// Commands retain stream order and become visible at the usual sync points.
     fn begin_decode(&mut self, _slot: usize) -> Result<()> {

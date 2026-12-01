@@ -177,9 +177,9 @@ LOCAL(attention_partition_local_queries4_heads3,4)
 #ifdef RINK_CUDA
 kernel void attention_prompt_tensor(device float* out [[buffer(0)]],device const float* q [[buffer(1)]],device const uchar* keys [[buffer(2)]],device const uchar* values [[buffer(3)]],device const float* new_keys [[buffer(4)]],device const float* new_values [[buffer(5)]],device const float* rel [[buffer(6)]],device const float* profiles [[buffer(7)]] KV_TABLE(8),constant Params& p [[buffer(15)]]) {
 #ifdef RINK_PAGED_KV
-    cuda_prompt_attention<false>(out,q,keys,values,new_keys,new_values,rel,profiles,pages,p);
+    cuda_paged_prompt(out,q,keys,values,new_keys,new_values,rel,profiles,pages,p);
 #else
-    cuda_prompt_attention<true>(out,q,keys,values,new_keys,new_values,rel,profiles,nullptr,p);
+    cuda_local_prompt(out,q,keys,values,new_keys,new_values,rel,profiles,p);
 #endif
 }
 #endif

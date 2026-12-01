@@ -962,6 +962,17 @@ kernel void matvec_bf16_3072(device float* y [[buffer(0)]], device const uchar* 
 }
 
 #ifdef RINK_CUDA
+kernel void dense_split_bf16(device uint* y [[buffer(0)]],device const float* x [[buffer(1)]],constant Params& p [[buffer(15)]],uint t [[thread_position_in_grid]]) {
+    uint pairs=p.u[0]/2;
+    if(t<pairs){
+        float2 v=*((device const float2*)(x+p.u[1])+t);
+        split_pair(v.x,v.y,y[t],y[pairs+t],y[2*pairs+t]);
+    }
+}
+kernel void dense_merge_f32(device float* y [[buffer(0)]],device const float* x [[buffer(1)]],constant Params& p [[buffer(15)]],uint t [[thread_position_in_grid]]) {
+    uint n=p.u[0];
+    if(t<n)y[t]=x[t]+(x[n+t]+x[2*n+t]);
+}
 kernel void matvec_bf16_cooperative(device float* y [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]], constant Params& p [[buffer(15)]]) {
     cuda_bf16_row(y,w,x+p.u[4],p.u[1],p.u[0]);
 }

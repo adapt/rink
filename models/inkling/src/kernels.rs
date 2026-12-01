@@ -154,6 +154,8 @@ impl<A: Accelerator> Kernels<A> {
             for name in [
                 "matvec_bf16_cooperative",
                 "matmul_cuda_bf16",
+                "dense_split_bf16",
+                "dense_merge_f32",
                 "expert_cuda_nvfp4",
                 "expert_cuda_nvfp4_up",
                 "expert_cuda_nvfp4_down",

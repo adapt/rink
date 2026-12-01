@@ -224,7 +224,7 @@ NATIVE_EXPERT(expert_prefill_mxfp8_up,2304,1,false,PORTABLE_BODY)
 NATIVE_EXPERT(expert_prefill_mxfp8_down,1152,1,true,PORTABLE_BODY)
 #undef PORTABLE_BODY
 #ifdef RINK_CUDA
-#define CUDA_BODY(COLS,FORMAT,DOWN) cuda_routed_prefill<COLS,FORMAT==0,DOWN>(y,w,scales,factors,x,groups,tiles,(device const uint*)table,p);
+#define CUDA_BODY(COLS,FORMAT,DOWN) cuda_routed_prefill<COLS,FORMAT==0,DOWN>(y,w,scales,factors,(device const uint*)x,groups,tiles,(device const uint*)table,p);
 NATIVE_EXPERT(expert_cuda_nvfp4_up,2304,0,false,CUDA_BODY)
 NATIVE_EXPERT(expert_cuda_nvfp4_down,1152,0,true,CUDA_BODY)
 NATIVE_EXPERT(expert_cuda_mxfp8_up,2304,1,false,CUDA_BODY)

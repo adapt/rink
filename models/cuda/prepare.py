@@ -61,7 +61,8 @@ def prepare(model, paged):
     primitives = (ROOT / "primitives.cuh").read_text()
     native = (ROOT.parent / model / "src/cuda.cuh").read_text()
     if model == "inkling":
-        native += "\n" + (ROOT.parent / model / "src/cuda_prefill.cuh").read_text()
+        for header in ["cuda_prefill.cuh", "cuda_attention.cuh"]:
+            native += "\n" + (ROOT.parent / model / "src" / header).read_text()
     return "\n".join([primitives, native, src])
 
 

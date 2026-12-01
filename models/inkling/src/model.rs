@@ -22,6 +22,9 @@ use std::{
 
 pub use rink_core::KvCachePrecision;
 
+mod cuda_projection;
+mod prefill;
+
 trait InklingCacheFlag {
     fn shader_flag(self) -> usize;
 }
@@ -141,6 +144,7 @@ pub struct Inkling<A: Accelerator> {
     active: usize,
     kv_cache: KvCachePrecision,
     attention_workspace: Option<A::Buffer>,
+    dense_workspace: Option<A::Buffer>,
     capacity: usize,
     pool: Pool<A::Buffer>,
     scratch: Arena<A::Buffer>,
@@ -254,6 +258,7 @@ impl<A: Accelerator> Inkling<A> {
             active: 0,
             kv_cache,
             attention_workspace: None,
+            dense_workspace: None,
             capacity,
             pool: Pool::new(),
             scratch: Arena::new(),
@@ -381,6 +386,9 @@ impl<A: Accelerator> Inkling<A> {
         if let Some(buffer) = self.attention_workspace.take() {
             self.pool.put(buffer);
         }
+        if let Some(buffer) = self.dense_workspace.take() {
+            self.pool.put(buffer);
+        }
     }
 
     fn alloc_state(&mut self, n: usize) -> Result<A::Buffer> {
@@ -493,26 +501,14 @@ impl<A: Accelerator> Inkling<A> {
     ) -> Result<A::Buffer> {
         let w = self.weights[name].clone();
         let y = self.alloc(rows * self.batch)?;
+        if self.device.kind() == rink_core::AcceleratorKind::Cuda
+            && self.cuda_projection(&y, &w, x, rows, cols, offset)?
+        {
+            return Ok(y);
+        }
         // Keep the original scalar/packed boundary: their reduction orders differ.
         // Scheduling changes must not switch a scalar projection to packed dots.
         let vectorized = cols % 4 == 0 && rows >= 128;
-        if self.device.kind() == rink_core::AcceleratorKind::Cuda
-            && self.batch >= 64
-            && rows >= 1024
-            && w.dtype == 1
-            && cols % 32 == 0
-            && offset % 4 == 0
-        {
-            self.run(
-                "matmul_cuda_bf16",
-                &[&y, &w.buffer, x],
-                &[rows, cols, w.dtype, self.batch, offset],
-                &[],
-                rows.div_ceil(64) * self.batch.div_ceil(32) * 128,
-                128,
-            )?;
-            return Ok(y);
-        }
         if self.batch > 1 {
             // Four-wide staging preserves each 8x8 accumulator's original
             // operation order, including short and partially filled tiles.
@@ -548,21 +544,6 @@ impl<A: Accelerator> Inkling<A> {
                 &[],
                 rows.div_ceil(if wide { 64 } else { 32 }) * self.batch.div_ceil(tile) * threads,
                 threads,
-            )?;
-            return Ok(y);
-        }
-        if self.device.kind() == rink_core::AcceleratorKind::Cuda
-            && !vectorized
-            && w.dtype == 1
-            && matches!(cols, 2304 | 4608)
-        {
-            self.run(
-                "matvec_bf16_cooperative",
-                &[&y, &w.buffer, x],
-                &[rows, cols, w.dtype, 1, offset],
-                &[],
-                rows * 256,
-                256,
             )?;
             return Ok(y);
         }
@@ -990,44 +971,8 @@ impl<A: Accelerator> Inkling<A> {
                 * (d + 2),
         )?;
         let profiles = self.w(&name!("{p}.rel_logits_proj.proj"));
-        // More score groups hide latency on small decode grids. Both larger
-        // decode grids and prompt batches benefit from ordered value prefetch.
-        // CUDA tensor prefill returns the same partition layout to the common
-        // softmax merge, including partial windows and masked queries.
         let (partition_kernel, partition_threads, query_tile, partition_heads) =
-            if self.device.kind() == rink_core::AcceleratorKind::Cuda
-                && self.batch >= 32
-                && d == 128
-                && c.d_rel == 16
-                && self.kv_cache == KvCachePrecision::F16
-            {
-                ("attention_prompt_tensor", 128, 16, qh)
-            } else if local
-                && d == 128
-                && qh == 3 * kh
-                && self.batch >= 128
-                && capacity >= 132
-                && n == capacity
-            {
-                ("attention_partition_local_queries4_heads3", 256, 4, kh)
-            } else if d == 128
-                && qh == 3 * kh
-                && ((local && self.batch >= 4)
-                    || (!local
-                        && self.device.kind() == rink_core::AcceleratorKind::Cuda
-                        && self.batch < 4
-                        && parts >= 32))
-            {
-                ("attention_partition_heads3", 256, 1, kh)
-            } else if !local && d == 128 && qh == 3 * kh && self.batch >= 4 && parts >= 8 {
-                ("attention_partition_queries4_heads3", 256, 4, kh)
-            } else if !local && d == 128 && self.batch >= 4 && parts >= 8 {
-                ("attention_partition_queries4", 256, 4, qh)
-            } else if self.batch == 1 && parts <= 2 {
-                ("attention_partition_wide", 512, 1, qh)
-            } else {
-                ("attention_partition_prefetch", 256, 1, qh)
-            };
+            prefill::attention_partition(self.device.kind(), local, &geometry);
         let (finish_kernel, finish_threads) = if self.batch > 1 && (129..=2048).contains(&parts) {
             ("attention_finish_cached", 128)
         } else {
@@ -1107,80 +1052,45 @@ impl<A: Accelerator> Inkling<A> {
         let caps = [c.mlp_gate_softcap, c.mlp_up_softcap];
         let y = self.alloc(output_rows * top * self.batch)?;
         if let Some(groups) = groups {
-            // Native CUDA and Metal projections consume 32- and 64-slot tile lists.
-            let native_tile = if self.device.kind() == rink_core::AcceleratorKind::Cuda {
-                32
+            let projection = prefill::GroupedProjection::select(
+                self.device.kind(),
+                groups.tile_size,
+                rows,
+                cols,
+                top,
+                format,
+                down,
+            );
+            let (input, lookup) = if projection.split_input {
+                let elements = self.batch * cols * if down { top } else { 1 };
+                let packed = self.projection_workspace(elements * 6)?;
+                self.split_bf16(&packed, x, elements, 0)?;
+                (
+                    packed,
+                    self.cuda_fp4_pairs
+                        .as_ref()
+                        .expect("32-slot CUDA expert table")
+                        .clone(),
+                )
             } else {
-                64
-            };
-            let native = groups.tile_size == native_tile
-                && rows == 2304
-                && top == 8
-                && cols == if down { 1152 } else { 2304 }
-                && format < 2;
-            let cuda_short = self.device.kind() == rink_core::AcceleratorKind::Cuda
-                && groups.tile_size == 8
-                && format == 0
-                && cols % 32 == 0
-                && cols >= 512
-                && rows >= 1024;
-            let row_tile = if cuda_short {
-                128
-            } else if native || groups.tile_size == 64 {
-                64
-            } else {
-                32
-            };
-            let threads = if !native && groups.tile_size >= 32 {
-                256
-            } else {
-                128
-            };
-            let lookup = if native {
-                self.cuda_fp4_pairs.clone().unwrap_or(lookup)
-            } else {
-                lookup
+                (x.clone(), lookup)
             };
             self.run(
-                if cuda_short {
-                    "expert_cuda_nvfp4"
-                } else if native && groups.tile_size == 32 {
-                    match (format, down) {
-                        (0, false) => "expert_cuda_nvfp4_up",
-                        (0, true) => "expert_cuda_nvfp4_down",
-                        (1, false) => "expert_cuda_mxfp8_up",
-                        _ => "expert_cuda_mxfp8_down",
-                    }
-                } else if native {
-                    match (format, down) {
-                        (0, false) => "expert_prefill_nvfp4_up",
-                        (0, true) => "expert_prefill_nvfp4_down",
-                        (1, false) => "expert_prefill_mxfp8_up",
-                        _ => "expert_prefill_mxfp8_down",
-                    }
-                } else if groups.tile_size == 64 {
-                    "expert_matmul_prefill"
-                } else if groups.tile_size == 32 {
-                    "expert_matmul_m32k32"
-                } else if format == 0 {
-                    "expert_matmul_nvfp4"
-                } else {
-                    "expert_matmul_tiled"
-                },
+                projection.kernel,
                 &[
                     &y,
                     &w,
                     &scales,
                     &factors,
-                    x,
+                    &input,
                     &groups.slots,
                     &groups.tiles,
                     &lookup,
                 ],
                 &[rows, cols, top, format, usize::from(down), self.batch],
                 &caps,
-                rows.div_ceil(row_tile) * groups.max_tiles * threads,
-                threads,
+                rows.div_ceil(projection.row_tile) * groups.max_tiles * projection.threads,
+                projection.threads,
             )?;
         } else {
             self.run(

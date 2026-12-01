@@ -9,4 +9,4 @@ license.workspace = true
 rink-core.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cudarc = { version = "=0.17.8", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
+cudarc = { version = "=0.17.8", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "dynamic-loading", "cuda-12000"] }
