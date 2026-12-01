@@ -64,3 +64,21 @@ for model in inkling-2-mini bonsai-2.5-27b; do
   python3 scripts/check_server.py --model "checkpoints/$model" --timing-trials 1
 done
 ```
+
+## Cold prompts and prefix reuse
+
+We measured Inkling 2 Mini on the A100 above with two active slots, a 262,144-token context per chat and a 524,288-token shared KV pool. The baseline was `ff5975b`. The throughput rows use the kernels from `c01b8af`. The HTTP rows compare the baseline with deployed revision `34af47e` using synthetic requests over loopback. Each cold request reported zero cached tokens.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Cold prefill, 2,048 tokens | 782 tokens/s | 1,586 tokens/s |
+| Cold prefill, 8,192 tokens | 688 tokens/s | 1,416 tokens/s |
+| Cold 12,586-token prompt, through one generated token | 18.98 s | 9.51 s |
+| Same request with 12,544 cached tokens | 0.38 s | 0.35 s |
+| Two distinct cold 2,064-token prompts, through both responses | 18.48 s | 3.09 s |
+| First visible text for a cold 14,881-token prompt with 15 tool declarations | 25.59 s | 12.85 s |
+| First visible text on repeat, with 14,848 cached tokens | 0.89 s | 0.83 s |
+
+The throughput rows use `rink bench` with a warm model and a reset sequence, one baseline trial and the mean of two optimized trials. Each HTTP measurement is a single observation. Both builds generated the same greeting for the tool-bearing request. The ten fixed-token replay checkpoints described above selected the same next token. The Tensor Core prefill changes FP32 reduction order, and individual logit values differed.
+
+With `34af47e`, a cold 2,064-token request arriving while a second chat streamed a 192-token reply completed in 8.81 seconds, down from 10.44 seconds at `ff5975b`. The streaming reply’s 95th-percentile gap between visible chunks fell from 163 to 140 milliseconds. Both servers used the default 32-token scheduling quantum.
