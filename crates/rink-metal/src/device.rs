@@ -80,6 +80,21 @@ impl Metal {
     pub fn allocated_memory(&self) -> u64 {
         self.device.current_allocated_size()
     }
+    /// Read a contiguous weight tensor directly into unified memory.
+    pub fn upload_file_range(
+        &mut self,
+        file: &std::fs::File,
+        offset: u64,
+        bytes: usize,
+    ) -> Result<MetalBuffer> {
+        use std::os::unix::fs::FileExt;
+        let buffer = self.allocate(bytes)?;
+        // The new shared buffer is initialized and has never been submitted
+        // to the GPU. No other handle can observe this exclusive write.
+        let dst = unsafe { std::slice::from_raw_parts_mut(buffer.raw.contents().cast(), bytes) };
+        file.read_exact_at(dst, offset)?;
+        Ok(buffer)
+    }
     pub fn set_profiling(&mut self, enabled: bool) {
         self.profiling = enabled;
     }

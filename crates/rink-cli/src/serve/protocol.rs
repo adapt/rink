@@ -40,10 +40,12 @@ pub(super) enum ToolChoice {
 #[serde(rename_all = "lowercase")]
 pub(super) enum ReasoningEffort {
     #[default]
+    #[serde(alias = "off")]
     None,
     Low,
     Medium,
     High,
+    Xhigh,
 }
 
 #[derive(Default)]
@@ -81,6 +83,7 @@ impl Settings {
             ReasoningEffort::Low => 0.25,
             ReasoningEffort::Medium => 0.5,
             ReasoningEffort::High => 0.9,
+            ReasoningEffort::Xhigh => 0.99,
         };
         Ok(Self {
             tools: schemas,
@@ -186,8 +189,12 @@ impl Message {
 pub(super) fn history(
     messages: &[Message],
     image_budget: usize,
-    order_results: bool,
+    model: crate::models::Kind,
 ) -> Result<(Vec<ChatTurn<'_>>, Vec<Attachment>)> {
+    let order_results = matches!(
+        model,
+        crate::models::Kind::Ergo | crate::models::Kind::Qwen4
+    );
     let mut attachments = Vec::new();
     let mut remaining = image_budget;
     let mut turns = Vec::with_capacity(messages.len());
@@ -232,7 +239,7 @@ pub(super) fn history(
                                 image_budget > 0,
                                 "the selected model does not support image input"
                             );
-                            let image = Attachment::from_url(&image_url.url)?;
+                            let image = Attachment::from_url(&image_url.url, model)?;
                             remaining = remaining
                                 .checked_sub(image.count)
                                 .context("image tokens exceed the model context")?;

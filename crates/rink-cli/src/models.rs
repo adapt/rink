@@ -7,6 +7,7 @@ pub enum Kind {
     Inkling,
     Bonsai,
     Ergo,
+    Qwen4,
 }
 impl Kind {
     pub fn detect(directory: &Path) -> Result<Self> {
@@ -19,9 +20,10 @@ impl Kind {
         {
             "inkling2_loop" => Ok(Self::Inkling),
             "prism_hadamard_qwen35" => Ok(Self::Bonsai),
+            "qwen4_moe" => Ok(Self::Qwen4),
             "ergo" => Ok(Self::Ergo),
             other => bail!(
-                "unsupported model_type {other:?}; supported models: Inkling 2 Mini, Bonsai 2.5, Ergo"
+                "unsupported model_type {other:?}; supported models: Inkling 2 Mini, Bonsai 2.5, Ergo, Qwen4-35B-A3B"
             ),
         }
     }
@@ -34,6 +36,8 @@ pub mod loaded {
     use rink_core::{Accelerator, AutoregressiveModel, KvCachePrecision, MultiSequenceModel};
 
     pub enum Model {
+        #[cfg(target_os = "macos")]
+        Qwen4(Box<rink_qwen4::Qwen4>),
         Inkling(Box<rink_inkling::Inkling<Device>>),
         Bonsai(Box<rink_bonsai::Bonsai<Device>>),
         #[cfg(target_os = "linux")]
@@ -137,6 +141,23 @@ pub mod loaded {
                     }
                     Ok(Self::Inkling(Box::new(m)))
                 }
+                Kind::Qwen4 => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        anyhow::ensure!(
+                            kv == KvCachePrecision::F16,
+                            "Qwen4 requires f16 KV storage"
+                        );
+                        Ok(Self::Qwen4(Box::new(rink_qwen4::Qwen4::load(
+                            device,
+                            directory,
+                            context,
+                            batch.unwrap_or(rink_qwen4::DEFAULT_PREFILL_BATCH),
+                        )?)))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    anyhow::bail!("Qwen4 requires macOS with Metal")
+                }
                 Kind::Ergo => {
                     #[cfg(target_os = "linux")]
                     {
@@ -165,6 +186,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.accelerator(),
                 Self::Bonsai(m) => m.accelerator(),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.accelerator(),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.accelerator(),
             }
@@ -173,6 +196,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.accelerator_mut(),
                 Self::Bonsai(m) => m.accelerator_mut(),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.accelerator_mut(),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.accelerator_mut(),
             }
@@ -219,6 +244,8 @@ pub mod loaded {
                 }
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => return m.enable_pool(slots, requested),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => return m.configure_pool(slots, requested),
             };
             Ok(pages * rink_core::paged_kv::PAGE_TOKENS)
         }
@@ -233,6 +260,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.prefill_batch_limit(),
                 Self::Bonsai(m) => m.prefill_batch_limit(),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.prefill_batch_limit(),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.prefill_batch_limit(),
             }
@@ -251,6 +280,8 @@ pub mod loaded {
                     _ => {}
                 }),
                 Self::Bonsai(m) => m.prefill_greedy_with_progress(tokens, progress),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.prefill_progress(tokens, progress),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => {
                     anyhow::ensure!(
@@ -277,6 +308,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.context_capacity(),
                 Self::Bonsai(m) => m.context_capacity(),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.context_capacity(),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.context_capacity(),
             }
@@ -285,6 +318,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.position(),
                 Self::Bonsai(m) => m.position(),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.position(),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.position(),
             }
@@ -293,6 +328,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.reset(),
                 Self::Bonsai(m) => m.reset(),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.reset(),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.reset(),
             }
@@ -301,6 +338,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.step(token),
                 Self::Bonsai(m) => m.step(token),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.step(token),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.step(token),
             }
@@ -309,6 +348,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.step_greedy(token),
                 Self::Bonsai(m) => m.step_greedy(token),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.step_greedy(token),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.step_greedy(token),
             }
@@ -317,6 +358,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.prefill(tokens),
                 Self::Bonsai(m) => m.prefill(tokens),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.prefill(tokens),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.prefill(tokens),
             }
@@ -325,6 +368,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.prefill_greedy(tokens),
                 Self::Bonsai(m) => m.prefill_greedy(tokens),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.prefill_greedy(tokens),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.prefill_greedy(tokens),
             }
@@ -353,6 +398,8 @@ pub mod loaded {
                     )?;
                     m.reserve_slot(slot, capacity)
                 }
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.reserve_slot(slot, capacity),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.reserve_slot(slot, capacity),
             }
@@ -361,6 +408,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.release_slot(slot),
                 Self::Bonsai(m) => m.release_slot(slot),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.release_slot(slot),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.release_slot(slot),
             }
@@ -369,6 +418,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.select_slot(slot),
                 Self::Bonsai(m) => m.select_slot(slot),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.select_slot(slot),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.select_slot(slot),
             }
@@ -380,6 +431,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.snapshot_prefix(budget),
                 Self::Bonsai(m) => m.snapshot_prefix(budget),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.snapshot_prefix(budget),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.snapshot_prefix(budget),
             }
@@ -388,6 +441,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.restore_prefix(state),
                 Self::Bonsai(m) => m.restore_prefix(state),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.restore_prefix(state),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.restore_prefix(state),
             }
@@ -396,6 +451,8 @@ pub mod loaded {
             match self {
                 Self::Inkling(m) => m.prefill_prefix(tokens),
                 Self::Bonsai(m) => m.prefill_prefix(tokens),
+                #[cfg(target_os = "macos")]
+                Self::Qwen4(m) => m.prefill_prefix(tokens),
                 #[cfg(target_os = "linux")]
                 Self::Ergo(m) => m.prefill_prefix(tokens),
             }

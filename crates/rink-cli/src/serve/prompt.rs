@@ -22,7 +22,7 @@ pub(super) struct Attachment {
 }
 
 impl Attachment {
-    pub fn from_url(url: &str) -> Result<Self> {
+    pub fn from_url(url: &str, model: crate::models::Kind) -> Result<Self> {
         let (metadata, encoded) = url
             .split_once(',')
             .context("image_url must contain an inline base64 PNG or JPEG data URL")?;
@@ -32,8 +32,15 @@ impl Attachment {
             "image_url must contain an inline base64 PNG or JPEG data URL"
         );
         let bytes = base64::decode(encoded).context("invalid base64 in image_url")?;
-        let count = Image::token_count_from_reader(Cursor::new(&bytes))
-            .context("invalid image_url attachment")?;
+        let count = if model == crate::models::Kind::Qwen4 {
+            let (w, h) = Image::dimensions_from_reader(Cursor::new(&bytes))
+                .context("invalid image_url attachment")?;
+            let (w, h) = rink_qwen4::image::grid(w as usize, h as usize)?;
+            w * h
+        } else {
+            Image::token_count_from_reader(Cursor::new(&bytes))
+                .context("invalid image_url attachment")?
+        };
         Ok(Self {
             bytes: bytes.into(),
             count,

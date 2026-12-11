@@ -14,6 +14,7 @@ use tokenizers::{
 };
 
 pub(super) enum Codec {
+    Qwen4(rink_qwen4::chat::Codec),
     Inkling(inkling::Codec),
     Bonsai(bonsai::Codec),
     Ergo(ergo::Codec),
@@ -22,6 +23,7 @@ pub(super) enum Codec {
 impl Codec {
     pub fn load(path: &Path) -> Result<Self> {
         match Kind::detect(path)? {
+            Kind::Qwen4 => Ok(Self::Qwen4(rink_qwen4::chat::Codec::load(path)?)),
             Kind::Inkling => {
                 let tokenizer = Tokenizer::from_file(path.join("tokenizer.json"))
                     .map_err(anyhow::Error::msg)?;
@@ -44,13 +46,32 @@ impl Codec {
         settings: &Settings,
         context: usize,
     ) -> Result<Prompt> {
-        let image_budget = if matches!(self, Self::Inkling(_)) {
-            context
-        } else {
-            0
+        let (kind, image_budget) = match self {
+            Self::Inkling(_) => (Kind::Inkling, context),
+            Self::Qwen4(_) => (Kind::Qwen4, context),
+            Self::Ergo(_) => (Kind::Ergo, 0),
+            Self::Bonsai(_) => (Kind::Bonsai, 0),
         };
-        let (turns, attachments) = history(messages, image_budget, matches!(self, Self::Ergo(_)))?;
+        let (turns, attachments) = history(messages, image_budget, kind)?;
         let (tokens, header) = match self {
+            Self::Qwen4(c) => {
+                ensure!(
+                    settings.tools.is_empty(),
+                    "Qwen4 tool calling is unavailable"
+                );
+                c.history(
+                    &turns,
+                    settings.effort,
+                    messages.iter().filter_map(|m| {
+                        if let Message::User { content } = m {
+                            Some(content.len())
+                        } else {
+                            None
+                        }
+                    }),
+                    messages.iter().filter_map(Message::assistant_reasoning),
+                )
+            }
             Self::Inkling(c) => c.chat_prompt_with_header(&turns, settings.effort, &settings.tools),
             Self::Ergo(c) => c.prompt_with_reasoning(
                 &turns,
@@ -62,12 +83,15 @@ impl Codec {
         let mut prompt = Prompt::new(tokens, header);
         if let Self::Inkling(c) = self {
             prompt.attach(attachments, c.image_token())?;
+        } else if let Self::Qwen4(_) = self {
+            prompt.attach(attachments, rink_qwen4::image::PATCH_TOKEN)?;
         }
         Ok(prompt)
     }
 
     pub fn is_stop(&self, token: u32) -> bool {
         match self {
+            Self::Qwen4(_) => [rink_qwen4::EOS, rink_qwen4::END_MESSAGE].contains(&token),
             Self::Inkling(c) => token == c.eos(),
             Self::Ergo(c) => c.is_stop(token),
             Self::Bonsai(c) => c.eos().contains(&token),
@@ -76,6 +100,12 @@ impl Codec {
 
     pub fn decoder(&self, settings: &Settings) -> ReplyDecoder<'_> {
         let (tokenizer, parser) = match self {
+            Self::Qwen4(c) => (
+                c.tokenizer(),
+                Parser::Qwen4 {
+                    thinking: settings.effort > 0.,
+                },
+            ),
             Self::Inkling(c) => (c.tokenizer(), Parser::Inkling(c.parser())),
             Self::Ergo(c) => (c.tokenizer(), Parser::Ergo(c.parser())),
             Self::Bonsai(c) => (
@@ -92,6 +122,7 @@ impl Codec {
 }
 
 enum Parser {
+    Qwen4 { thinking: bool },
     Inkling(inkling::ResponseParser),
     Bonsai(bonsai::ResponseParser),
     Ergo(ergo::Parser),
@@ -113,6 +144,21 @@ pub(super) struct ReplyDecoder<'a> {
 impl ReplyDecoder<'_> {
     pub fn push(&mut self, token: u32) -> Result<Option<Output>> {
         let visible = match &mut self.parser {
+            Parser::Qwen4 { thinking } => {
+                if token == rink_qwen4::chat::END_THINK || token == rink_qwen4::chat::THINK {
+                    *thinking = token == rink_qwen4::chat::THINK;
+                    self.text = self.tokenizer.decode_stream(true);
+                    false
+                } else if *thinking {
+                    return Ok(self
+                        .text
+                        .step(token)
+                        .map_err(anyhow::Error::msg)?
+                        .map(Output::Reasoning));
+                } else {
+                    true
+                }
+            }
             Parser::Inkling(p) => match p.push(token, self.tokenizer)? {
                 inkling::Event::Token(inkling::Channel::Text, _) => true,
                 inkling::Event::Token(_, _) => false,
@@ -157,6 +203,7 @@ impl ReplyDecoder<'_> {
 
     pub fn finish(&mut self, settings: &Settings) -> Result<Vec<ApiFunction>> {
         let calls = match &mut self.parser {
+            Parser::Qwen4 { .. } => Vec::new(),
             Parser::Inkling(p) => p.finish()?,
             Parser::Ergo(p) => p.finish()?,
             Parser::Bonsai(p) => p.finish(self.tokenizer)?,

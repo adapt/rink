@@ -38,9 +38,16 @@ impl Image {
     /// Inspect dimensions and channel depth before allocating decoded pixels.
     /// EXIF rotation swaps axes but preserves this tile count.
     pub fn token_count_from_reader(reader: impl BufRead + Seek) -> Result<usize> {
-        let decoder = Self::decoder(reader)?;
-        let (width, height) = decoder.dimensions();
+        let (width, height) = Self::dimensions_from_reader(reader)?;
         Ok(width.div_ceil(40) as usize * height.div_ceil(40) as usize)
+    }
+
+    pub fn dimensions_from_reader(reader: impl BufRead + Seek) -> Result<(u32, u32)> {
+        Ok(Self::decoder(reader)?.dimensions())
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
     }
 
     fn decoder<'a>(reader: impl BufRead + Seek + 'a) -> Result<impl ImageDecoder + 'a> {

@@ -244,7 +244,7 @@ fn tool_history_matches_each_result_to_one_call_in_its_round() {
     let messages: Vec<Message> =
         serde_json::from_value(json!([calls, result("b"), result("a")])).unwrap();
     assert!(
-        matches!(protocol::history(&messages, 4096,false).unwrap().0.last(),
+        matches!(protocol::history(&messages, 4096,crate::models::Kind::Inkling).unwrap().0.last(),
         Some(rink_core::chat::ChatTurn::ToolResults(results)) if results == &[("right","ok"),("left","ok")])
     );
     for invalid in [
@@ -256,7 +256,7 @@ fn tool_history_matches_each_result_to_one_call_in_its_round() {
         json!([{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"x","arguments":"[]"}}]},result("a")]),
     ] {
         let messages: Vec<Message> = serde_json::from_value(invalid).unwrap();
-        assert!(protocol::history(&messages, 4096, false).is_err());
+        assert!(protocol::history(&messages, 4096, crate::models::Kind::Inkling).is_err());
     }
 }
 

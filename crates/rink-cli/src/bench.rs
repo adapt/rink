@@ -99,8 +99,12 @@ pub fn run(options: Options) -> Result<()> {
         prefill_window,
         prefill_batch,
     } = options;
-    let tokenizer = tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
-        .map_err(|e| anyhow::anyhow!("loading tokenizer: {e}"))?;
+    let tokenizer = if crate::models::Kind::detect(&directory)? == crate::models::Kind::Qwen4 {
+        rink_qwen4::chat::tokenizer(&directory)?
+    } else {
+        tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
+            .map_err(anyhow::Error::msg)?
+    };
     let encoded = tokenizer
         .encode(
             "Explain how a computer processes information, using clear examples. ",

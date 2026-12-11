@@ -1112,6 +1112,7 @@ dependencies = [
  "rink-ergo",
  "rink-inkling",
  "rink-metal",
+ "rink-qwen4",
  "rink-tools",
  "serde",
  "serde_json",
@@ -1180,6 +1181,23 @@ dependencies = [
  "metal",
  "objc",
  "rink-core",
+]
+
+[[package]]
+name = "rink-qwen4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "half",
+ "image",
+ "memmap2",
+ "rink-core",
+ "rink-metal",
+ "safetensors",
+ "serde_json",
+ "tempfile",
+ "tokenizers",
 ]
 
 [[package]]

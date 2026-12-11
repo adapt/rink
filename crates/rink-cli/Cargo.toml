@@ -15,6 +15,7 @@ base64 = "0.13"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 clap = { workspace = true, features = ["env"] }
+rink-qwen4.workspace = true
 rink-core.workspace = true
 rink-ergo.workspace = true
 rink-bonsai.workspace = true

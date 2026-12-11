@@ -17,6 +17,8 @@ impl ServeModel for crate::models::loaded::Model {
     fn prefill_image_prefix(&mut self, tokens: &[u32], image: &Image) -> Result<()> {
         match self {
             Self::Inkling(model) => model.prefill_image_prefix(tokens, image),
+            #[cfg(target_os = "macos")]
+            Self::Qwen4(_) => crate::qwen4::prefill_image(self, tokens, image),
             _ => anyhow::bail!("the selected model does not support image input"),
         }
     }

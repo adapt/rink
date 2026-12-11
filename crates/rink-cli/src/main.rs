@@ -10,6 +10,8 @@ mod bonsai;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ergo;
 mod models;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod qwen4;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
 use std::path::PathBuf;
@@ -195,6 +197,11 @@ enum Command {
         /// Maximum prefill batch: a power of two from 32 through 4096.
         #[arg(long)]
         prefill_batch: Option<usize>,
+    },
+    /// Prepare the official Qwen4 checkpoint for faster Metal startup.
+    Prepare {
+        #[arg(long)]
+        model: PathBuf,
     },
     /// Validate the model configuration and show its physical/virtual layer layout.
     Inspect {
@@ -399,8 +406,29 @@ fn main() -> Result<()> {
                 anyhow::bail!("benchmark requires macOS with Metal or Linux with CUDA")
             }
         }
+        Command::Prepare { model } => {
+            ensure!(
+                models::Kind::detect(&model)? == models::Kind::Qwen4,
+                "prepare supports Qwen4-35B-A3B on Metal"
+            );
+            #[cfg(target_os = "macos")]
+            {
+                println!("{}", rink_qwen4::prepare(&model)?.display());
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            anyhow::bail!("Qwen4 preparation requires macOS with Metal")
+        }
         Command::Inspect { model } => {
-            if models::Kind::detect(&model)? == models::Kind::Ergo {
+            let kind = models::Kind::detect(&model)?;
+            if kind == models::Kind::Qwen4 {
+                rink_qwen4::validate(&model)?;
+                println!(
+                    "Qwen4-35B-A3B, 30 Gated DeltaNet layers, 10 sparse attention layers, 8 of 256 routed experts plus one shared expert, 1048576 token context"
+                );
+                return Ok(());
+            }
+            if kind == models::Kind::Ergo {
                 let c = rink_ergo::config::Config::load(&model)?;
                 println!(
                     "Amazon Ergo MXFP4, {} layers, {} of {} routed experts per token, {} token context",
@@ -411,7 +439,7 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            if models::Kind::detect(&model)? == models::Kind::Bonsai {
+            if kind == models::Kind::Bonsai {
                 let c = rink_bonsai::Config::load(model.join("config.json"))?;
                 let t = &c.text_config;
                 let full = (0..t.num_hidden_layers).filter(|&i| t.is_full(i)).count();
@@ -506,7 +534,20 @@ fn main() -> Result<()> {
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                if models::Kind::detect(&model)? == models::Kind::Ergo {
+                let kind = models::Kind::detect(&model)?;
+                if kind == models::Kind::Qwen4 {
+                    ensure!(tools.tool.is_empty(), "Qwen4 host tools are unavailable");
+                    return qwen4::chat(
+                        &model,
+                        max_tokens,
+                        context,
+                        effort,
+                        show_thinking,
+                        kv_cache,
+                        prefill_batch,
+                    );
+                }
+                if kind == models::Kind::Ergo {
                     return ergo::chat(
                         &model,
                         max_tokens,
@@ -517,7 +558,7 @@ fn main() -> Result<()> {
                         prefill_batch,
                     );
                 }
-                if models::Kind::detect(&model)? == models::Kind::Bonsai {
+                if kind == models::Kind::Bonsai {
                     bonsai::validate(kv_cache, prefill_batch)?;
                     return bonsai::chat(
                         &model,
@@ -578,8 +619,8 @@ fn generate(
     kv_cache: KvCachePrecision,
     prefill_batch: Option<usize>,
 ) -> Result<()> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if models::Kind::detect(&directory)? == models::Kind::Ergo {
+    let kind = models::Kind::detect(&directory)?;
+    if kind == models::Kind::Ergo {
         ensure!(image.is_none(), "Ergo accepts text only");
         return ergo::generate(
             &directory,
@@ -591,7 +632,20 @@ fn generate(
             prefill_batch,
         );
     }
-    if models::Kind::detect(&directory)? == models::Kind::Bonsai {
+    if kind == models::Kind::Qwen4 {
+        return qwen4::generate(
+            &directory,
+            &prompt,
+            max_tokens,
+            context,
+            raw,
+            image.as_deref(),
+            effort,
+            kv_cache,
+            prefill_batch,
+        );
+    }
+    if kind == models::Kind::Bonsai {
         bonsai::validate(kv_cache, prefill_batch)?;
         ensure!(image.is_none(), "Bonsai image input is not implemented yet");
         return bonsai::generate(

@@ -8,6 +8,7 @@ Each model has its own Rust crate, configuration, and accelerator kernels.
 | --- | --- | --- |
 | Inkling 2 Mini | Text and images | Bash and file reading |
 | [Bonsai 2.5 27B](https://prismml.com/news/bonsai-2-5-27b) | Text | Bash and file reading |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Text and images on Metal | — |
 | [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) | Text | Bash and file reading |
 
 Inkling and Bonsai use the same forward pass and paged KV cache on Metal and CUDA.
@@ -20,7 +21,7 @@ both platforms. [NVIDIA A100](benchmarks/cuda-a100.md) · [Apple M4 Max](benchma
 - On Linux, install a C++ compiler and Python 3 for the build, and the NVIDIA driver and CUDA 12 NVRTC library for execution. The GPU selects the native instruction set when the model loads.
 - A Rust toolchain with support for edition 2024.
 - The Hugging Face CLI (`hf`) to download the model files.
-- About 20 GB of disk space for Inkling. Bonsai needs 8.6 GB. Ergo needs 626 GB for its weights.
+- About 20 GB of disk space for Inkling. Bonsai needs 8.6 GB. Qwen4 needs 114 GB for the download and another 19.5 GB for its optional prepared weights. Ergo needs 626 GB for its weights.
 
 Use a Mac with 48 GB or more unified memory for the default chat settings.
 For a 32 GB Mac, use the smaller context below.
@@ -61,6 +62,31 @@ cargo run --release -- chat --model checkpoints/bonsai-2.5-27b
 The Bonsai download needs 8.6 GB of disk space. rink reads its packed weights
 directly. Python and MLX are not needed to run it. See the
 [Bonsai notes](models/bonsai/README.md) for supported features and validation.
+
+## Run Qwen4-35B-A3B on Metal
+
+Download Qwen’s original BF16 checkpoint and run the release build on an Apple silicon Mac.
+Run `prepare` once to pack the language projections into 4-bit groups on Metal.
+The resulting `rink-q4-v1.safetensors` takes 18.1 GiB beside the original shards.
+Future launches load it directly. Rink can also pack the projections in memory
+during startup. The 41 GB n-gram table stays mapped from disk. Each token reads sixteen rows.
+The native Rust and Metal backend uses the tokenizer files in `tokenizer-compat/`.
+
+```sh
+hf download Qwen/Qwen4-35B-A3B \
+  --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 \
+  --local-dir checkpoints/Qwen4-35B-A3B-original
+cargo run --release -- prepare --model checkpoints/Qwen4-35B-A3B-original
+cargo run --release -- chat --model checkpoints/Qwen4-35B-A3B-original --effort 0
+```
+
+Use `/image PATH` in chat or `generate --image PATH` for a PNG or JPEG. The vision
+encoder loads on the first image. `--effort 0` requests a direct answer. Positive
+effort enables Qwen’s thinking channel. `serve` supports text and image parts and
+streams reasoning separately. Each active request reserves its own KV and recurrent
+state within the server’s token budget. Qwen4 uses single-token greedy decoding.
+Tool calls, video input, and multi-token prediction are unsupported.
+[M4 Max throughput and validation](benchmarks/qwen4.md)
 
 ## Run Amazon Ergo on CUDA
 
@@ -118,13 +144,15 @@ The server supports greedy decoding, JSON or SSE responses,
 `max_completion_tokens` (also `max_tokens`), and streaming usage counts.
 The default reply allowance is 16,384 tokens or the remaining context, whichever is
 smaller. Set `reasoning_effort` to `none` (default), `low`, `medium`, or `high`.
+Qwen4 also accepts its native `off` and `xhigh` settings.
 
-Inkling accepts images in user messages, including earlier turns. Send a content
+Inkling and Qwen4 accept images in user messages, including earlier turns. Send a content
 array with `{"type":"text","text":"What is this?"}` and an `image_url` part
 such as `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`.
-Supply inline 8-bit PNG or JPEG data. Parts are processed in order and each
-40-by-40-pixel tile counts as one prompt token, including partial edge tiles.
-A cached prefix containing an image is reused only for identical image bytes.
+Supply inline 8-bit PNG or JPEG data. Parts are processed in order. Inkling counts
+each 40-by-40-pixel tile, including partial edge tiles, as one prompt token.
+Qwen4 counts each 32-by-32-pixel region after resizing as one image token.
+Inkling reuses a cached image prefix only for identical image bytes.
 
 Pass OpenAI-style function definitions in `tools`. With `tool_choice: "auto"`
 (default), the model can answer directly or return calls with
@@ -132,14 +160,14 @@ Pass OpenAI-style function definitions in `tools`. With `tool_choice: "auto"`
 as a `tool` message with the matching `tool_call_id`. Use `tool_choice: "none"`
 to disable calls for a turn. Forced calls and strict schemas are unsupported.
 
-The default context is 262,144 tokens, the same as interactive chat. The model
-keeps a pool of full-attention keys and values in GPU memory. Each chat takes
+The default context is 262,144 tokens, the same as interactive chat. Inkling,
+Bonsai, and Ergo keep a pool of full-attention keys and values in GPU memory. Each chat takes
 128-token pages as its history grows and returns them on completion or disconnect.
 Its output allowance counts toward its logical limit. Two chats can use
 interleaved pages in the same buffers. Local attention and recurrent state
 stay private to each chat.
 
-The server automatically reuses exact token prefixes across requests to the
+Inkling, Bonsai, and Ergo automatically reuse exact token prefixes across requests to the
 loaded model. It checkpoints complete pages around the system instructions and
 tool declarations, near the end of the prompt, and at matching prefixes learned
 from earlier requests. Concurrent chats can read the same full-attention pages.
@@ -159,14 +187,14 @@ A `prefill_complete` event reports elapsed milliseconds since slot admission.
 After loading the weights and warming the inference workspace, the server sizes
 the pool from available VRAM on CUDA or the recommended working set on Metal.
 The startup line reports its size.
-Set `--kv-pool-tokens` to choose a size in tokens, rounded up to a whole page.
+Set `--kv-pool-tokens` to choose a size in tokens. Models using pages round up to a whole page.
 When pages get scarce, the scheduler lets a chat finish and release its pages
 before granting growth that would leave every chat waiting. A request whose
 prompt and reply allowance cannot fit on their own receives HTTP 503.
 
 By default up to two active chats share the weights. When a chat is decoding,
-Ergo processes up to 192 prompt tokens between pairs of decode steps. Inkling
-and Bonsai default to 32 prompt tokens between individual decode steps. When
+Ergo processes up to 192 prompt tokens between pairs of decode steps. Inkling,
+Bonsai, and Qwen4 default to 32 prompt tokens between individual decode steps. When
 every active chat is prefilling, the worker rotates through them using the
 model's native batch size. Another 16 requests can wait.
 Use `--max-active`, `--context`, `--prefill-chunk`, and `--max-queued` to
@@ -189,7 +217,7 @@ Enter one message per line. Replies appear as the model generates them.
 
 Chat uses a 262,144-token context, a 16,384-token reply limit, and effort `0.9` by default.
 The reply limit includes reasoning tokens. The context limit covers the full conversation.
-Chat, generate, bench, and serve share each model’s paged KV implementation. A single
+For Inkling, Bonsai, and Ergo, chat, generate, bench, and serve share the model’s paged KV implementation. A single
 conversation draws pages from a pool sized for its configured context. Every
 full-attention read and write uses the same page-table kernels, including when
 all its pages happen to be consecutive. `/reset` returns its pages for reuse.
@@ -212,7 +240,7 @@ in 48 GB of unified memory.
 
 ## Tools
 
-All three models support Bash and text file reading. Inkling also supports image reading.
+Inkling, Bonsai, and Ergo support Bash and text file reading. Inkling also supports image reading.
 
 Enable file reading and Bash:
 

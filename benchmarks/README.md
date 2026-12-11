@@ -1,5 +1,8 @@
 # Inference benchmarks
 
+The [Qwen4-35B-A3B Metal benchmark](qwen4.md) measures prompt processing,
+generation, startup and numerical agreement with a 4-bit reference on the M4 Max.
+
 The latest NVIDIA A100 measurements compare CUDA prefill, decode, HTTP latency
 and paged attention on both released checkpoints. [A100 optimizations](cuda-a100-optimization.md)
 

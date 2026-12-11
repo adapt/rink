@@ -98,6 +98,9 @@ impl Checkpoint {
         )
         .with_context(|| format!("loading {name}"))
     }
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
     pub fn contains(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
